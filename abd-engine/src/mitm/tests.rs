@@ -49,6 +49,7 @@ mod app_policy;
 mod cookie;
 mod csp;
 mod dns_activity;
+mod doh;
 mod hls;
 mod removeheader;
 mod removeparam;
@@ -194,106 +195,117 @@ async fn rig(setup: Setup) -> Rig {
                     return;
                 };
                 let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-                let svc = service_fn(move |mut req: Request<Incoming>| {
-                    hits.fetch_add(1, Relaxed);
-                    if req.uri().path() == "/raw-host" {
-                        let host = req
-                            .headers()
-                            .get(hyper::header::HOST)
-                            .and_then(|value| value.to_str().ok())
-                            .unwrap_or("-");
-                        let authority = req.uri().authority().map_or("-", |value| value.as_str());
-                        let body = format!("{host}|{authority}");
-                        return std::future::ready(Ok(Response::new(
-                            Full::new(Bytes::from(body)).boxed(),
-                        )));
-                    }
-                    if let Some(response) = delayed_or_late_fixture(req.uri().path()) {
-                        return std::future::ready(Ok(response));
-                    }
-                    // `/upgrade` switches protocols and then never closes.
-                    if req.uri().path() == "/upgrade" {
-                        let upgraded = hyper::upgrade::on(&mut req);
-                        tokio::spawn(async move {
-                            let _held = upgraded.await;
-                            std::future::pending::<()>().await;
-                        });
-                        return std::future::ready(Ok(Response::builder()
-                            .status(StatusCode::SWITCHING_PROTOCOLS)
-                            .header("connection", "upgrade")
-                            .header("upgrade", "websocket")
-                            .body(Full::new(Bytes::new()).boxed())
-                            .unwrap()));
-                    }
-                    if let Some(response) = replacement_fixture(&req)
-                        .or_else(|| cookie::fixture(&req))
-                        .or_else(|| removeheader::fixture(&req))
-                        .or_else(|| hls::fixture(&req))
-                        .or_else(|| urltransform::fixture(&req))
-                    {
-                        return std::future::ready(Ok(response.map(BodyExt::boxed)));
-                    }
-                    // `/big/<n>` is answered with n MiB, for the measurements.
-                    let body = match req.uri().path().strip_prefix("/big/") {
-                        Some(n) => Bytes::from(vec![0u8; n.parse::<usize>().unwrap() << 20]),
-                        None => Bytes::from(format!("{} {}", req.method(), req.uri().path())),
-                    };
-                    let mut resp = Response::new(Full::new(body));
-                    // `/page…` is a page, which says how it was asked for.
-                    if req.uri().path().starts_with("/page") {
-                        let asked = req
-                            .headers()
-                            .get(ACCEPT_ENCODING)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("none");
-                        // `/page/named` has an element with a class.
-                        let named = if req.uri().path().ends_with("/named") {
-                            "<div class=\"ad-box\"></div>"
-                        } else {
-                            ""
-                        };
-                        let page = match req.uri().path() {
-                            "/page/script" | "/page/trusted-types" | "/page/no-head" => {
-                                let policy = if req.uri().path().ends_with("/trusted-types") {
-                                    "script-src 'self'; style-src 'self'; require-trusted-types-for 'script'"
-                                } else {
-                                    "script-src 'self'; style-src 'self'; object-src 'none'"
-                                };
-                                resp.headers_mut().insert(
-                                    hyper::header::CONTENT_SECURITY_POLICY,
-                                    hyper::header::HeaderValue::from_static(policy),
-                                );
-                                if req.uri().path().ends_with("/no-head") {
-                                    return std::future::ready(Ok::<_, hyper::Error>(
-                                        Response::builder()
-                                            .header(hyper::header::CONTENT_TYPE, "text/html")
-                                            .header(hyper::header::CONTENT_SECURITY_POLICY, policy)
-                                            .body(
-                                                Full::new(Bytes::from_static(b"<body>no head"))
-                                                    .boxed(),
-                                            )
-                                            .unwrap(),
-                                    ));
-                                }
-                                format!(
-                                    "<!doctype html><html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self'\"><script src=page.js></script></head><body>{asked}</body></html>"
-                                )
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let hits = hits.clone();
+                    async move {
+                        hits.fetch_add(1, Relaxed);
+                        let mut req = match doh::handle_fixture(req).await {
+                            std::ops::ControlFlow::Break(response) => {
+                                return Ok(response.map(BodyExt::boxed));
                             }
-                            _ => format!(
-                                "<!doctype html><html><head><title>t</title></head>\
-                                 <body>{asked}{named}</body></html>"
-                            ),
+                            std::ops::ControlFlow::Continue(req) => req,
                         };
-                        *resp.body_mut() = Full::new(Bytes::from(page));
-                        let html = hyper::header::HeaderValue::from_static("text/html");
-                        resp.headers_mut().insert(hyper::header::CONTENT_TYPE, html);
+                        if req.uri().path() == "/raw-host" {
+                            let host = req
+                                .headers()
+                                .get(hyper::header::HOST)
+                                .and_then(|value| value.to_str().ok())
+                                .unwrap_or("-");
+                            let authority =
+                                req.uri().authority().map_or("-", |value| value.as_str());
+                            let body = format!("{host}|{authority}");
+                            return Ok(Response::new(Full::new(Bytes::from(body)).boxed()));
+                        }
+                        if let Some(response) = delayed_or_late_fixture(req.uri().path()) {
+                            return Ok(response);
+                        }
+                        // `/upgrade` switches protocols and then never closes.
+                        if req.uri().path() == "/upgrade" {
+                            let upgraded = hyper::upgrade::on(&mut req);
+                            tokio::spawn(async move {
+                                let _held = upgraded.await;
+                                std::future::pending::<()>().await;
+                            });
+                            return Ok(Response::builder()
+                                .status(StatusCode::SWITCHING_PROTOCOLS)
+                                .header("connection", "upgrade")
+                                .header("upgrade", "websocket")
+                                .body(Full::new(Bytes::new()).boxed())
+                                .unwrap());
+                        }
+                        if let Some(response) = replacement_fixture(&req)
+                            .or_else(|| cookie::fixture(&req))
+                            .or_else(|| removeheader::fixture(&req))
+                            .or_else(|| hls::fixture(&req))
+                            .or_else(|| urltransform::fixture(&req))
+                        {
+                            return Ok(response.map(BodyExt::boxed));
+                        }
+                        // `/big/<n>` is answered with n MiB, for the measurements.
+                        let body = match req.uri().path().strip_prefix("/big/") {
+                            Some(n) => Bytes::from(vec![0u8; n.parse::<usize>().unwrap() << 20]),
+                            None => Bytes::from(format!("{} {}", req.method(), req.uri().path())),
+                        };
+                        let mut resp = Response::new(Full::new(body));
+                        // `/page…` is a page, which says how it was asked for.
+                        if req.uri().path().starts_with("/page") {
+                            let asked = req
+                                .headers()
+                                .get(ACCEPT_ENCODING)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("none");
+                            // `/page/named` has an element with a class.
+                            let named = if req.uri().path().ends_with("/named") {
+                                "<div class=\"ad-box\"></div>"
+                            } else {
+                                ""
+                            };
+                            let page = match req.uri().path() {
+                                "/page/script" | "/page/trusted-types" | "/page/no-head" => {
+                                    let policy = if req.uri().path().ends_with("/trusted-types") {
+                                        "script-src 'self'; style-src 'self'; require-trusted-types-for 'script'"
+                                    } else {
+                                        "script-src 'self'; style-src 'self'; object-src 'none'"
+                                    };
+                                    resp.headers_mut().insert(
+                                        hyper::header::CONTENT_SECURITY_POLICY,
+                                        hyper::header::HeaderValue::from_static(policy),
+                                    );
+                                    if req.uri().path().ends_with("/no-head") {
+                                        return Ok::<_, hyper::Error>(
+                                            Response::builder()
+                                                .header(hyper::header::CONTENT_TYPE, "text/html")
+                                                .header(
+                                                    hyper::header::CONTENT_SECURITY_POLICY,
+                                                    policy,
+                                                )
+                                                .body(
+                                                    Full::new(Bytes::from_static(b"<body>no head"))
+                                                        .boxed(),
+                                                )
+                                                .unwrap(),
+                                        );
+                                    }
+                                    format!(
+                                        "<!doctype html><html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self'\"><script src=page.js></script></head><body>{asked}</body></html>"
+                                    )
+                                }
+                                _ => format!(
+                                    "<!doctype html><html><head><title>t</title></head>\
+                                     <body>{asked}{named}</body></html>"
+                                ),
+                            };
+                            *resp.body_mut() = Full::new(Bytes::from(page));
+                            let html = hyper::header::HeaderValue::from_static("text/html");
+                            resp.headers_mut().insert(hyper::header::CONTENT_TYPE, html);
+                        }
+                        // `/last` ends the connection with its answer.
+                        if req.uri().path() == "/last" {
+                            let close = hyper::header::HeaderValue::from_static("close");
+                            resp.headers_mut().insert(hyper::header::CONNECTION, close);
+                        }
+                        Ok::<_, hyper::Error>(resp.map(BodyExt::boxed))
                     }
-                    // `/last` ends the connection with its answer.
-                    if req.uri().path() == "/last" {
-                        let close = hyper::header::HeaderValue::from_static("close");
-                        resp.headers_mut().insert(hyper::header::CONNECTION, close);
-                    }
-                    std::future::ready(Ok::<_, hyper::Error>(resp.map(BodyExt::boxed)))
                 });
                 let io = TokioIo::new(tls);
                 if h2 {

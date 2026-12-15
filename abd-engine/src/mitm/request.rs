@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::future::Future;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -29,6 +30,8 @@ use crate::rewrite::RewritePlan;
 use crate::stealth::{self, StealthPlan};
 use crate::tls::Tls;
 
+mod doh;
+mod doh_json;
 mod forward;
 mod judgement;
 mod response;
@@ -65,10 +68,31 @@ pub(super) struct Shared {
     pub(super) tunnel: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
+async fn try_doh<'a, F>(
+    shared: &Shared,
+    req: Request<Incoming>,
+    host: &str,
+    rewrite: &mut RewritePlan,
+    upstream: F,
+) -> ControlFlow<anyhow::Result<Response<Body>>, (Request<Incoming>, F)>
+where
+    F: Future<Output = anyhow::Result<&'a Upstream>>,
+{
+    match doh::try_handle(shared, req, host, rewrite, upstream).await {
+        ControlFlow::Break(result) => ControlFlow::Break(result),
+        ControlFlow::Continue((req, upstream)) => match doh_json::parse_request(&req) {
+            Some(query) => ControlFlow::Break(
+                doh_json::handle(shared, req, query, host, rewrite, upstream).await,
+            ),
+            None => ControlFlow::Continue((req, upstream)),
+        },
+    }
+}
+
 pub(super) async fn serve<'a>(
     shared: &Shared,
     mut req: Request<Incoming>,
-    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
+    mut upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
 ) -> anyhow::Result<Response<Body>> {
     let ctx = &shared.ctx;
     let package = &shared.package;
@@ -104,12 +128,12 @@ pub(super) async fn serve<'a>(
     ) {
         return Ok(response);
     }
-    let filtered = filtered.filter(|_| url_filtering);
-    let told = filtered
+    let url_filtered = filtered.filter(|_| url_filtering);
+    let told = url_filtered
         .and_then(|_| told_page(&req))
         .map(|(value, page)| (value.clone(), page));
     let method = req.method().clone();
-    let mut matched = filtered.map(|(url, host)| MatchedRequest {
+    let mut matched = url_filtered.map(|(url, host)| MatchedRequest {
         shared,
         filters: &for_app,
         url: Cow::Borrowed(url),
@@ -118,7 +142,7 @@ pub(super) async fn serve<'a>(
         metadata: RequestMetadata::new(&req, &method, told.as_ref().map(|(v, p)| (v, p))),
     });
     let fallback = if matched.is_some() { "" } else { url };
-    let (judged, rewrite) = match &mut matched {
+    let (judged, mut rewrite) = match &mut matched {
         Some(request) if request.temporarily_allowed(kind) => (None, RewritePlan::default()),
         Some(request) => match prepare_request(request, &filters, &mut req, kind) {
             RequestPlan::Respond(response) => return Ok(response),
@@ -126,6 +150,18 @@ pub(super) async fn serve<'a>(
         },
         None => (None, RewritePlan::default()),
     };
+    // Evaluate URL rules against the resolver request first; only allowed
+    // requests enter DoH query inspection.
+    if filtered.is_some() {
+        let host = judged.as_ref().map_or("", |(request, _)| request.host);
+        match try_doh(shared, req, host, &mut rewrite, upstream).await {
+            ControlFlow::Break(result) => return result,
+            ControlFlow::Continue((rest, up)) => {
+                req = rest;
+                upstream = up;
+            }
+        }
+    }
     let url = judged
         .as_ref()
         .map_or(fallback, |(request, _)| request.url.as_ref());

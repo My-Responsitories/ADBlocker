@@ -50,8 +50,9 @@ class VpnDirectDnsDeviceTest {
         assertNull(VpnService.prepare(context), "Grant VPN consent on the test emulator")
         services.userData().setFilterMethod(FilterMethod.Vpn)
         check(abd.apps().isEmpty() && abd.userRules().isEmpty()) { "The device check needs a fresh installation" }
+        val directTransports = listOf(DnsTransport.Udp, DnsTransport.Tcp)
         suspend fun lookups(selected: Boolean, result: String) {
-            for (transport in DnsTransport.entries) {
+            for (transport in directTransports) {
                 assertEquals("$selected $result", fetch(context, probe, selected, directDns = transport), transport.name)
             }
         }
@@ -71,7 +72,7 @@ class VpnDirectDnsDeviceTest {
                     it.event.takeIf { event -> event.packageName == probe && event.host == "example.com" }?.dns
                 }.take(4).toList()
             }
-            assertEquals(DnsTransport.entries + DnsTransport.entries, queries.map { it.transport })
+            assertEquals(directTransports + directTransports, queries.map { it.transport })
             assertEquals(List(2) { DnsOutcome.Blocked } + List(2) { DnsOutcome.Reply }, queries.map { it.outcome })
             assertEquals(List(4) { 1 }, queries.map { it.queryType })
         } finally {

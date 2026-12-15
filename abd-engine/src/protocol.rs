@@ -1266,6 +1266,7 @@ mod tests {
             (DnsTransport::Udp, 1, DnsOutcome::Blocked, 0, Some(0)),
             (DnsTransport::Tcp, 28, DnsOutcome::Reply, 18, Some(3)),
             (DnsTransport::Udp, 65, DnsOutcome::Failed, 1000, None),
+            (DnsTransport::Doh, 1, DnsOutcome::AliasBlocked, 12, Some(0)),
         ] {
             hub.lookup(
                 audience,

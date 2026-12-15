@@ -328,8 +328,10 @@ traffic encrypted.
 ### Root mode
 
 - Plain DNS filtering covers unencrypted DNS lookups from filtered apps.
-  Queries sent through Android's strict Private DNS (when a provider hostname
-  is configured) or an app's own encrypted DNS (such as DoH) bypass port-53
+  Standard DNS-over-HTTPS (`application/dns-message` and `application/dns-json`)
+  is also filtered in place when HTTPS inspection decrypts the app's DoH
+  connection. Queries sent through Android's strict Private DNS (when a
+  provider hostname is configured) or uninspected encrypted DNS bypass DNS
   filtering. Enabling **Block Private DNS fallback (TCP 853)** lets Android's
   automatic Private DNS fall back to filtered DNS, while strict Private DNS
   fails to resolve instead of falling back. Android may also answer from its
@@ -351,9 +353,10 @@ traffic encrypted.
 - Android counts filtered apps' traffic under ADBlocker's data usage.
 - Most third-party apps trust only system certificates and therefore receive
   domain filtering rather than URL filtering.
-- Filters plain DNS through the virtual resolver and recognized app queries
-  to other servers on UDP or TCP port 53. Strict Private DNS and an app's
-  encrypted DNS (such as DoH) bypass this filter.
+- Filters plain DNS through the virtual resolver, recognized app queries
+  to other servers on UDP or TCP port 53, and standard DoH inside decrypted
+  HTTPS connections. Strict Private DNS and uninspected encrypted DNS bypass
+  this filter.
 - Refuses recognized QUIC Initial packets on any UDP port for active filtered
   apps unless exempted by a `$network` address rule.
 - `$network` address rules cover both TCP and UDP destinations (including when

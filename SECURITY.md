@@ -281,9 +281,12 @@ record type, transport, elapsed time, result and DNS response code. DNS
 events omit answer records, alias targets and resolver addresses. They
 are never written to disk or included in backups.
 
-Strict Private DNS and an app's own encrypted DNS, including DoH, bypass
-port-53 DNS filtering, and so does a socket an app bound to an address of its
-own or connected before its lookups were brought to the daemon. Enabling TCP
+Strict Private DNS and uninspected encrypted DNS (such as pinned, excluded, or
+non-standard DoH) bypass port-53 DNS filtering, and so does a socket an app
+bound to an address of its own or connected before its lookups were brought to
+the daemon. Standard DoH (`application/dns-message` and `application/dns-json`)
+carried inside decrypted HTTPS connections is filtered in place with the same
+DNS rules and CNAME uncloaking. Enabling TCP
 853 rejection (`block-dot-853`) rejects outbound port 853 for active apps
 under the fail-open capture quota only in address families where port-53
 capture is live, and removes the rejection immediately if DNS serving stops.
@@ -383,8 +386,9 @@ query does not trigger a direct retry. As in root mode, Activity can show
 query details in memory only during recording or with the buffer enabled.
 
 The virtual resolver refuses DNS over TLS for Android's automatic Private
-DNS probes. Strict Private DNS and an app's own encrypted DNS, including
-DoH, bypass DNS filtering. Android and apps can reuse cached DNS answers
+DNS probes. Strict Private DNS and uninspected encrypted DNS (such as pinned,
+excluded, or non-standard DoH) bypass DNS filtering; standard DoH inside
+decrypted HTTPS connections is filtered in place. Android and apps can reuse cached DNS answers
 until their TTL expires. ECH can also hide a domain from the separate TLS
 filter. Certificate pinning limits request inspection even after a
 connection falls back to TCP.

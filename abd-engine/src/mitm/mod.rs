@@ -454,7 +454,45 @@ impl Ctx {
     pub fn blocks_udp_host(&self, uid: u32, host: &str) -> bool {
         self.blocks_name(uid, host, NameUse::Transport)
     }
+}
 
+impl crate::dns::Policy for Ctx {
+    fn dns_block_response(&self) -> crate::dns_config::BlockResponse {
+        self.dns_config().block_response
+    }
+
+    fn cname_uncloaking(&self) -> bool {
+        self.dns_config().cname_uncloaking
+    }
+
+    fn blocks_lookup(&self, uid: u32, host: &str) -> bool {
+        Self::blocks_lookup(self, uid, host)
+    }
+
+    fn allows_host(&self, uid: u32, host: &str) -> bool {
+        self.lists.allow.read().unwrap().covers(host) || self.temporary_host(uid, host)
+    }
+
+    fn blocks_alias(&self, uid: u32, target: &str) -> bool {
+        Self::blocks_alias(self, uid, target)
+    }
+}
+
+impl crate::dns::LookupContext for Ctx {
+    fn lookup_package(&self, uid: u32) -> Option<Arc<str>> {
+        self.package(uid)
+    }
+
+    fn is_lookup_package(&self, uid: u32, app: &str) -> bool {
+        self.is_package(uid, app)
+    }
+
+    fn live_hub(&self) -> &crate::live::Hub {
+        &self.services.live
+    }
+}
+
+impl Ctx {
     fn blocks_name(&self, uid: u32, host: &str, usage: NameUse) -> bool {
         let Some(host) = crate::host::canonical_authority(host, "https", 443)
             .filter(|name| !name.explicit_port)

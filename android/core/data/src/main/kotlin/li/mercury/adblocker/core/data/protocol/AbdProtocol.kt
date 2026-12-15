@@ -491,6 +491,7 @@ private class WatchDnsDto(
         val protocol = when (transport) {
             "udp" -> DnsTransport.Udp
             "tcp" -> DnsTransport.Tcp
+            "doh" -> DnsTransport.Doh
             else -> return null
         }
         val result = when (outcome) {

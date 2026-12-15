@@ -540,10 +540,11 @@ class AbdProtocolTest {
         val events = case("watch-dns.jsonl").lineSequence().filter(String::isNotBlank).map {
             assertIs<WatchEvent.Request>(parseWatchLine(it, 1)).event
         }.toList()
-        assertEquals(listOf(Verdict.HostBlocked, Verdict.DnsReply, Verdict.DnsFailed), events.map { it.verdict })
+        assertEquals(listOf(Verdict.HostBlocked, Verdict.DnsReply, Verdict.DnsFailed, Verdict.HostBlocked), events.map { it.verdict })
         assertEquals(DnsObservation(DnsTransport.Udp, 1, DnsOutcome.Blocked, 0, 0), events.first().dns)
         assertEquals(DnsObservation(DnsTransport.Tcp, 28, DnsOutcome.Reply, 18, 3), events[1].dns)
-        assertEquals(DnsObservation(DnsTransport.Udp, 65, DnsOutcome.Failed, 1000, null), events.last().dns)
+        assertEquals(DnsObservation(DnsTransport.Udp, 65, DnsOutcome.Failed, 1000, null), events[2].dns)
+        assertEquals(DnsObservation(DnsTransport.Doh, 1, DnsOutcome.AliasBlocked, 12, 0), events.last().dns)
     }
 
     @Test

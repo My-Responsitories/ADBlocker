@@ -18,14 +18,15 @@
 //! a query, and every answer, belongs to the app and its resolver.
 
 mod observation;
+mod policy;
 pub use crate::protocol_types::{DnsOutcome, DnsTransport};
-pub use observation::Lookup;
+pub use observation::{Lookup, LookupContext};
+pub use policy::{Policy, alias_blocked, blocked_answer, filter_reply};
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use crate::dns_config::BlockResponse;
-use crate::mitm::Ctx;
 
 pub const HEADER: usize = 12;
 const QR: u16 = 0x8000;
@@ -189,43 +190,6 @@ impl<'a> Question<'a> {
         }
         result
     }
-}
-
-/// The answer to `question` for the filtered app of `uid` when the rules
-/// block the host it asks about, valid for `ttl` seconds; none when the
-/// app is not filtered, the host is trusted, or nothing blocks it.
-pub fn blocked_answer(ctx: &Ctx, uid: u32, question: &Question<'_>, ttl: u32) -> Option<Vec<u8>> {
-    let host = question.host()?;
-    let mode = ctx.dns_config().block_response;
-    ctx.blocks_lookup(uid, &host)
-        .then(|| question.local_answer_with(ttl, false, mode))
-}
-
-/// Inspects an upstream DNS response for CNAME cloaking targets. If CNAME
-/// uncloaking is enabled, the queried host is not explicitly trusted, and any
-/// CNAME alias reachable from the queried host is blocked for `uid`, returns a
-/// synthesized block answer for the original question.
-pub fn filter_reply(
-    ctx: &Ctx,
-    uid: u32,
-    question: &Question<'_>,
-    reply: &[u8],
-    ttl: u32,
-) -> Option<Vec<u8>> {
-    let cfg = ctx.dns_config();
-    if !cfg.cname_uncloaking {
-        return None;
-    }
-    let host = question.host()?;
-    if ctx.lists.allow.read().unwrap().covers(&host) || ctx.temporary_host(uid, &host) {
-        return None;
-    }
-    for target in cname_targets(reply, &host) {
-        if ctx.blocks_alias(uid, &target) {
-            return Some(question.local_answer_with(ttl, false, cfg.block_response));
-        }
-    }
-    None
 }
 
 /// Synthesizes a SERVFAIL response for `request` when the configured encrypted

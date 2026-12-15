@@ -15,16 +15,23 @@
 //! One optional event for the app-facing lookup, including a local refusal
 //! or an unanswered exchange. Never retain resolver addresses or raw errors.
 
-use super::{Ctx, DnsOutcome, DnsTransport, Question, TC};
-use crate::live::Audience;
+use super::{DnsOutcome, DnsTransport, Question, TC};
+use crate::live::{Audience, Hub};
 use crate::protocol_types::DnsEvent;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// Context queries needed to attribute and emit a DNS lookup event.
+pub trait LookupContext: Send + Sync + 'static {
+    fn lookup_package(&self, uid: u32) -> Option<Arc<str>>;
+    fn is_lookup_package(&self, uid: u32, app: &str) -> bool;
+    fn live_hub(&self) -> &Hub;
+}
+
 pub struct Lookup(Option<Pending>);
 
 struct Pending {
-    ctx: Arc<Ctx>,
+    ctx: Arc<dyn LookupContext>,
     uid: u32,
     app: Arc<str>,
     audience: Audience,
@@ -35,25 +42,46 @@ struct Pending {
 }
 
 impl Lookup {
-    pub fn start(ctx: Option<&Arc<Ctx>>, uid: u32, query: &[u8], transport: DnsTransport) -> Self {
+    pub fn start<C: LookupContext>(
+        ctx: Option<&Arc<C>>,
+        uid: u32,
+        query: &[u8],
+        transport: DnsTransport,
+    ) -> Self {
+        let Some(question) = Question::parse(query, false) else {
+            return Self(None);
+        };
+        let Some(host) = question.host() else {
+            return Self(None);
+        };
+        Self::start_host(ctx, uid, host, question.kind(), transport)
+    }
+
+    pub fn start_host<C: LookupContext>(
+        ctx: Option<&Arc<C>>,
+        uid: u32,
+        host: String,
+        kind: u16,
+        transport: DnsTransport,
+    ) -> Self {
         Self(ctx.and_then(|ctx| {
-            let app = ctx.package(uid)?;
-            let audience = ctx.services.live.audience(&app)?;
-            let question = Question::parse(query, false)?;
+            let app = ctx.lookup_package(uid)?;
+            let audience = ctx.live_hub().audience(&app)?;
+            let ctx: Arc<dyn LookupContext> = ctx.clone();
             Some(Pending {
-                ctx: ctx.clone(),
+                ctx,
                 uid,
                 app,
                 audience,
-                host: question.host()?,
+                host,
                 transport,
-                kind: question.kind(),
+                kind,
                 started: Instant::now(),
             })
         }))
     }
 
-    pub fn finish(mut self, outcome: DnsOutcome, answer: &[u8]) {
+    pub fn finish(self, outcome: DnsOutcome, answer: &[u8]) {
         let flags = answer
             .get(2..4)
             .map(|bytes| u16::from_be_bytes([bytes[0], bytes[1]]));
@@ -63,8 +91,12 @@ impl Lookup {
         } else {
             outcome
         };
+        self.finish_rcode(outcome, flags.map(|f| (f & 15) as u8));
+    }
+
+    pub fn finish_rcode(mut self, outcome: DnsOutcome, rcode: Option<u8>) {
         if let Some(pending) = self.0.take() {
-            pending.report(outcome, flags.map(|f| (f & 15) as u8));
+            pending.report(outcome, rcode);
         }
     }
 }
@@ -79,8 +111,8 @@ impl Drop for Lookup {
 
 impl Pending {
     fn report(self, outcome: DnsOutcome, rcode: Option<u8>) {
-        if self.ctx.is_package(self.uid, &self.app) {
-            self.ctx.services.live.lookup(
+        if self.ctx.is_lookup_package(self.uid, &self.app) {
+            self.ctx.live_hub().lookup(
                 self.audience,
                 &self.app,
                 self.host,

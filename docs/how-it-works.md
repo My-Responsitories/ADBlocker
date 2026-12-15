@@ -115,7 +115,13 @@ seconds) and an idle connection (10 seconds). At a limit it drops the one
 query, and the app's resolver asks again.
 
 Private DNS uses TLS on port 853, and apps' own encrypted DNS uses HTTPS:
-neither is captured on port 53. Enabling `block-dot-853` in root mode
+neither is captured on port 53. When HTTPS inspection decrypts an app's
+standard DNS-over-HTTPS connection (RFC 8484 `application/dns-message` over
+`POST` or `GET`, or `application/dns-json`), the engine filters each DNS
+question in place—returning a valid HTTP `200 OK` blocked DNS response
+according to the configured block response mode without contacting the
+upstream DoH server—and applies CNAME uncloaking to allowed responses.
+Enabling `block-dot-853` in root mode
 rejects outbound TCP 853 for active apps under the same fail-open quota in
 address families where port-53 capture is active, and removes the rejection
 immediately if DNS serving stops. Android's automatic Private DNS then falls

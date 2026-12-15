@@ -168,6 +168,7 @@ pub enum Seen {
 pub enum DnsTransport {
     Udp,
     Tcp,
+    Doh,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]

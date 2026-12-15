@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use http_body_util::BodyExt;
 use hyper::body::{Body as _, Incoming};
-use hyper::header::{CONNECTION, CONTENT_SECURITY_POLICY, HeaderName, HeaderValue, UPGRADE};
+use hyper::header::{CONNECTION, CONTENT_SECURITY_POLICY, HeaderValue, UPGRADE};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 
@@ -26,7 +26,7 @@ use super::response::{empty, hide, hiding_for};
 use super::{Body, Shared, Upstream, trace};
 use crate::filter::Filters;
 use crate::limits::{BLOCKED_DRAIN_WAIT, MAX_BLOCKED_DRAIN};
-use crate::mitm::upstream::LINGER_TIME;
+use crate::mitm::upstream::{LINGER_TIME, ReqBody};
 use crate::relay;
 use crate::rewrite::RewritePlan;
 use crate::rule::action::{cookie, html};
@@ -132,9 +132,8 @@ async fn forward_response(
     let app_upgrade = (connect_tunnel || req.headers().contains_key(UPGRADE))
         .then(|| hyper::upgrade::on(&mut req));
     let stealth = rewrite.stealth;
-    cookie::request(req.headers_mut(), rewrite.cookie_rules());
-    stealth::apply_request_headers(stealth, req.headers_mut(), host);
-    let mut resp = match forward(upstream, req, rewrite.request_headers.drain(..)).await {
+    apply_request_rewrites(req.headers_mut(), host, &mut rewrite);
+    let mut resp = match send_upstream(upstream, req.map(ReqBody::Incoming)).await {
         Ok(response) => response,
         Err(e) => {
             let Shared { ctx, package, .. } = shared;
@@ -258,14 +257,23 @@ async fn drain(mut body: Incoming) -> bool {
     false
 }
 
-async fn forward(
-    upstream: &Upstream,
-    mut req: Request<Incoming>,
-    remove_headers: impl Iterator<Item = HeaderName>,
-) -> Result<Response<Incoming>, hyper::Error> {
-    for name in remove_headers {
-        req.headers_mut().remove(name);
+pub(super) fn apply_request_rewrites(
+    headers: &mut hyper::HeaderMap,
+    host: &str,
+    rewrite: &mut RewritePlan,
+) {
+    let stealth = rewrite.stealth;
+    cookie::request(headers, rewrite.cookie_rules());
+    stealth::apply_request_headers(stealth, headers, host);
+    for name in rewrite.request_headers.drain(..) {
+        headers.remove(name);
     }
+}
+
+pub(super) async fn send_upstream(
+    upstream: &Upstream,
+    req: Request<ReqBody>,
+) -> Result<Response<Incoming>, hyper::Error> {
     match upstream {
         Upstream::H2(tx) => tx.clone().send_request(req).await,
         Upstream::H1(tx) => {

@@ -58,6 +58,7 @@ private fun DnsObservation.questionLabel(): String {
     val protocol = when (transport) {
         DnsTransport.Udp -> "UDP"
         DnsTransport.Tcp -> "TCP"
+        DnsTransport.Doh -> "DoH"
     }
     return isolateLtr("$protocol · ${queryName(queryType)}")
 }

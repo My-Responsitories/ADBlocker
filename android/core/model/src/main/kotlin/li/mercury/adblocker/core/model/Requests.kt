@@ -56,7 +56,7 @@ enum class PassReason {
 
 enum class DecisionStage { Connection, Request, Response, Dns }
 
-enum class DnsTransport { Udp, Tcp }
+enum class DnsTransport { Udp, Tcp, Doh }
 
 enum class DnsOutcome { Blocked, AliasBlocked, Reply, Truncated, Failed }
 
