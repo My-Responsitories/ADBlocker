@@ -39,7 +39,9 @@ fun FailureView(failure: LoadFailure, onRetry: () -> Unit, modifier: Modifier = 
 
 /** What can be done about [failure], in a sentence: what a screen says under the failure's title. */
 @Composable
-fun failureText(failure: LoadFailure): String = stringResource(failureStrings(failure).second)
+fun failureText(failure: LoadFailure): String = stringResource(failureTextResource(failure))
+
+fun failureTextResource(failure: LoadFailure): Int = failureStrings(failure).second
 
 private fun failureStrings(failure: LoadFailure): Pair<Int, Int> = when (failure) {
     LoadFailure.NoRoot -> R.string.core_ui_failure_no_root to R.string.core_ui_failure_no_root_text
@@ -47,5 +49,8 @@ private fun failureStrings(failure: LoadFailure): Pair<Int, Int> = when (failure
     LoadFailure.EngineMissing -> R.string.core_ui_failure_engine_missing to R.string.core_ui_failure_engine_missing_text
     LoadFailure.TimedOut -> R.string.core_ui_failure_timed_out to R.string.core_ui_failure_timed_out_text
     LoadFailure.ModuleOutdated -> R.string.core_ui_failure_update_needed to R.string.core_ui_failure_update_needed_text
+    LoadFailure.RootStopFailed -> R.string.core_ui_failure_root_start to R.string.core_ui_failure_root_stop_text
+    LoadFailure.RootCleanupFailed -> R.string.core_ui_failure_root_start to R.string.core_ui_failure_root_cleanup_text
+    LoadFailure.RootStopAndCleanupFailed -> R.string.core_ui_failure_root_start to R.string.core_ui_failure_root_stop_and_cleanup_text
     LoadFailure.Failed -> R.string.core_ui_failure_failed to R.string.core_ui_failure_failed_text
 }

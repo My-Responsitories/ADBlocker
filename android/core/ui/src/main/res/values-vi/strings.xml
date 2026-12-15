@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Thiết lập chế độ root trong phần Cài đặt.</string>
     <string name="core_ui_failure_update_needed">Cần cập nhật chế độ root</string>
     <string name="core_ui_failure_update_needed_text">Cập nhật trong phần Cài đặt.</string>
+    <string name="core_ui_failure_root_start">Không thể khởi động chế độ root</string>
+    <string name="core_ui_failure_root_stop_text">Không thể dừng dịch vụ lọc trước đó. Hãy khởi động lại thiết bị rồi thử lại.</string>
+    <string name="core_ui_failure_root_cleanup_text">Không thể xóa các quy tắc mạng cũ. Hãy khởi động lại thiết bị rồi thử lại.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Không thể dừng dịch vụ lọc trước đó và xóa các quy tắc mạng của dịch vụ này. Hãy khởi động lại thiết bị rồi thử lại.</string>
     <string name="core_ui_failure_failed">Không tải được</string>
     <string name="core_ui_failure_failed_text">Dịch vụ lọc không phản hồi. Kiểm tra trạng thái trong phần Cài đặt.</string>
     <string name="core_ui_failure_timed_out">Hết thời gian chờ</string>

@@ -26,8 +26,6 @@ LOG=$DATA/abd.log
 # Root managers and adb shells can supply different inherited umasks. The
 # data holds the key of an authority the filtered apps trust.
 umask 077
-. "$MODDIR/stop.sh"
-mkdir -p "$DATA" && chmod 700 "$DATA" || exit 1
 
 log() {
     message="--- $(date '+%F %T') $*"
@@ -43,6 +41,29 @@ log() {
         [ "$sent" -eq 1 ] || printf '%s\n' "$message" >&2 || :
     fi
 }
+
+# Even a failed start can write diagnostics. Prepare and rotate the log
+# first, but always stop and withdraw capture if storage is unavailable.
+data_ready=1
+if ! mkdir -p "$DATA" || ! chmod 700 "$DATA"; then
+    log "could not prepare the data directory"
+    data_ready=0
+fi
+
+# Start a new log once the old one passes 1 MiB. Checked at each start only.
+if [ -f "$LOG" ]; then
+    size=$(stat -c %s "$LOG" 2>/dev/null) || size=0
+    case "$size" in
+    '' | *[!0-9]*) size=0 ;;
+    esac
+    if [ "$size" -gt 1048576 ]; then
+        mv -f "$LOG" "$LOG.old" || log "could not rotate the log"
+    fi
+fi
+
+abd_stop_log() { log "$@"; }
+. "$MODDIR/stop.sh"
+[ "$data_ready" -eq 1 ] || exit 1
 
 # Flashed in a root manager over the module the app had installed: this one
 # takes over. stop.sh has stopped that one's daemon, by the pid files every
@@ -122,17 +143,6 @@ if [ "$(getprop sys.boot_completed)" != 1 ]; then
             exit 1
         fi
     ) </dev/null >/dev/null 2>&1 &
-fi
-
-# Start a new log once the old one passes 1 MiB. Checked at each start only.
-if [ -f "$LOG" ]; then
-    size=$(stat -c %s "$LOG" 2>/dev/null) || size=0
-    case "$size" in
-    '' | *[!0-9]*) size=0 ;;
-    esac
-    if [ "$size" -gt 1048576 ]; then
-        mv -f "$LOG" "$LOG.old" || log "could not rotate the log"
-    fi
 fi
 
 # Started again, by whoever turned the module back on.

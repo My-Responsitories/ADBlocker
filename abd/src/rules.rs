@@ -153,6 +153,20 @@ pub(crate) fn device_command(tool: &str) -> Command {
     command
 }
 
+// timeout can start but fail to find the tool it was asked to run.
+// A timeout or a killed command has already exhausted its wait budget.
+fn tool_status(tool: &str, status: std::process::ExitStatus) -> anyhow::Result<i32> {
+    match status.code() {
+        Some(127) => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{tool} not found"),
+        )
+        .into()),
+        Some(code) => Ok(code),
+        None => anyhow::bail!("{tool} did not finish"),
+    }
+}
+
 impl Tools for System {
     fn run(&mut self, tool: &str, args: &[&str], input: &str) -> anyhow::Result<i32> {
         let mut child = device_command(tool)
@@ -167,11 +181,10 @@ impl Tools for System {
             // what failed.
             let _ = stdin.write_all(input.as_bytes());
         }
-        child
+        let status = child
             .wait()
-            .with_context(|| format!("waiting for {tool}"))?
-            .code()
-            .with_context(|| format!("{tool} did not finish"))
+            .with_context(|| format!("waiting for {tool}"))?;
+        tool_status(tool, status)
     }
 
     fn route_present(&mut self, family: Family) -> anyhow::Result<bool> {
@@ -196,7 +209,7 @@ impl Tools for System {
         let stdout = child.stdout.take().context("policy routing output")?;
         let result = abd_engine::files::read_limited(stdout, MAX_RULES_BYTES);
         anyhow::ensure!(
-            child.wait()?.success(),
+            tool_status("ip", child.wait()?)? == 0,
             "reading policy routing rules failed"
         );
         Ok(!result?.trim().is_empty())
@@ -606,7 +619,7 @@ impl Rules {
         for family in Family::BOTH {
             remove_route(self.tools.as_mut(), family);
         }
-        let cleanup = Family::BOTH.map(|family| {
+        let [v4, v6] = Family::BOTH.map(|family| {
             let result = remove_chains(self.tools.as_mut(), family, &CHAINS, JUMPS.iter().rev());
             self.state[family as usize] = if result.is_ok() {
                 State::Absent
@@ -615,8 +628,7 @@ impl Rules {
             };
             result
         });
-        let cleanup: anyhow::Result<()> = cleanup.into_iter().collect();
-        disarmed.and(cleanup)
+        crate::cleanup::finish([disarmed, v4, v6])
     }
 }
 
@@ -625,6 +637,19 @@ mod tests {
     use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
     use super::*;
+
+    #[test]
+    fn a_missing_tool_is_distinct_from_one_that_ran_out_of_time() {
+        use std::os::unix::process::ExitStatusExt as _;
+        let run = |code| super::tool_status("ip", std::process::ExitStatus::from_raw(code << 8));
+        let missing = run(127).unwrap_err();
+        assert_eq!(
+            missing.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(run(124).unwrap(), 124);
+        assert_eq!(run(137).unwrap(), 137);
+    }
 
     #[derive(Default)]
     struct Kernel {
@@ -1167,7 +1192,11 @@ mod tests {
             kernel.blocked = vec!["iptables "];
             kernel.commands.clear();
         }
-        assert!(rules.remove().is_err());
+        let error = rules.remove().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            ErrorKind::WouldBlock
+        );
         let kernel = fake.0.borrow();
         assert_eq!(
             kernel.commands.first().map(String::as_str),

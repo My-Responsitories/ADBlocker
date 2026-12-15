@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Configurez le mode root dans les paramètres.</string>
     <string name="core_ui_failure_update_needed">Mise à jour du mode root requise</string>
     <string name="core_ui_failure_update_needed_text">Mettez-le à jour dans les paramètres.</string>
+    <string name="core_ui_failure_root_start">Impossible de démarrer le mode root</string>
+    <string name="core_ui_failure_root_stop_text">Impossible d’arrêter le service de filtrage précédent. Redémarrez l’appareil et réessayez.</string>
+    <string name="core_ui_failure_root_cleanup_text">Impossible de supprimer les anciennes règles réseau. Redémarrez l’appareil et réessayez.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Impossible d’arrêter le service de filtrage précédent ou de supprimer ses règles réseau. Redémarrez l’appareil et réessayez.</string>
     <string name="core_ui_failure_failed">Échec du chargement</string>
     <string name="core_ui_failure_failed_text">Le service de filtrage n\'a pas répondu. Vérifiez son état dans les paramètres.</string>
     <string name="core_ui_failure_timed_out">Délai dépassé</string>

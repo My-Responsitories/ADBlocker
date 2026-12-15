@@ -259,8 +259,8 @@ impl Rules {
                 *chain = Chain::Absent;
             }
         }
-        let chains: anyhow::Result<()> = removed.into_iter().collect();
-        withdrawn.and(chains)
+        let [v4, v6] = removed;
+        crate::cleanup::finish([withdrawn, v4, v6])
     }
 }
 

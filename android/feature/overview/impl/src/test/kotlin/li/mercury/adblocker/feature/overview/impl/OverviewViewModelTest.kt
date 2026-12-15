@@ -156,12 +156,16 @@ class OverviewViewModelTest {
 
     private var snapshotFailure: Exception? = null
     private var started = false
+    private var startFailure: Exception? = null
     private var rootManager: String? = null
     private var moduleState = ModuleState.Ready
     private var installing: CompletableDeferred<Unit>? = null
 
     private val module = object : ModuleRepository by unexpected() {
-        override suspend fun startDaemon() = started
+        override suspend fun startDaemon(): Boolean {
+            startFailure?.let { throw it }
+            return started
+        }
 
         override suspend fun turnOnAgain() = started
 
@@ -364,6 +368,19 @@ class OverviewViewModelTest {
         val message = viewModel.pendingMessages.value.single().message
         assertEquals(R.string.feature_overview_module_disabled_in, message.text)
         assertEquals(listOf<Any>("Magisk"), message.args)
+    }
+
+    @Test
+    fun givenThePreviousServiceCannotStop_whenStarting_thenOverviewExplainsTheFailure() = runTest {
+        userData.setFilterMethod(FilterMethod.Root)
+        startFailure = AbdException.RootStartFailed(LoadFailure.RootStopFailed)
+        shown()
+        viewModel.startService()
+        runCurrent()
+        assertEquals(
+            li.mercury.adblocker.core.ui.R.string.core_ui_failure_root_stop_text,
+            viewModel.pendingMessages.value.single().message.text,
+        )
     }
 
     @Test

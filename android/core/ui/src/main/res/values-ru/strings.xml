@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Настройте режим root в настройках.</string>
     <string name="core_ui_failure_update_needed">Нужно обновить режим root</string>
     <string name="core_ui_failure_update_needed_text">Обновите его в настройках.</string>
+    <string name="core_ui_failure_root_start">Не удалось запустить режим root</string>
+    <string name="core_ui_failure_root_stop_text">Не удалось остановить предыдущую службу фильтрации. Перезагрузите устройство и повторите попытку.</string>
+    <string name="core_ui_failure_root_cleanup_text">Не удалось удалить прежние сетевые правила. Перезагрузите устройство и повторите попытку.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Не удалось остановить предыдущую службу фильтрации и удалить её сетевые правила. Перезагрузите устройство и повторите попытку.</string>
     <string name="core_ui_failure_failed">Не удалось загрузить</string>
     <string name="core_ui_failure_failed_text">Служба фильтрации не ответила. Проверьте ее состояние в настройках.</string>
     <string name="core_ui_failure_timed_out">Время ожидания истекло</string>

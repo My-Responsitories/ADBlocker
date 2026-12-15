@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Siapkan mode root di Setelan.</string>
     <string name="core_ui_failure_update_needed">Mode root perlu diperbarui</string>
     <string name="core_ui_failure_update_needed_text">Perbarui di Setelan.</string>
+    <string name="core_ui_failure_root_start">Tidak dapat memulai mode root</string>
+    <string name="core_ui_failure_root_stop_text">Layanan pemfilteran sebelumnya tidak dapat dihentikan. Mulai ulang perangkat dan coba lagi.</string>
+    <string name="core_ui_failure_root_cleanup_text">Aturan jaringan sebelumnya tidak dapat dihapus. Mulai ulang perangkat dan coba lagi.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Layanan pemfilteran sebelumnya tidak dapat dihentikan dan aturan jaringannya tidak dapat dihapus. Mulai ulang perangkat dan coba lagi.</string>
     <string name="core_ui_failure_failed">Gagal memuat</string>
     <string name="core_ui_failure_failed_text">Layanan penyaringan tidak merespons. Periksa statusnya di Setelan.</string>
     <string name="core_ui_failure_timed_out">Waktu habis</string>

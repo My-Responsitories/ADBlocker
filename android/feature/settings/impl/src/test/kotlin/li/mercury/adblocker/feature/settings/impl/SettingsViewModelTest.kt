@@ -758,6 +758,37 @@ class SettingsViewModelTest {
     }
 
     @Test
+    fun givenCleanupFails_whenSwitchingToRoot_thenSettingsExplainsWhyTheVpnStaysOn() = runTest {
+        shouldDefer = true
+        installFailure = AbdException.RootStartFailed(LoadFailure.RootCleanupFailed)
+        showSettings()
+        viewModel.switchToRoot()
+        assertEquals(FilterMethod.Vpn, userData.userData.value.method)
+        assertTrue(userData.userData.value.rootSwitchPending)
+        assertEquals(li.mercury.adblocker.core.ui.R.string.core_ui_failure_root_cleanup_text, takeMessageText())
+    }
+
+    @Test
+    fun givenCleanupFails_whenUpdating_thenSettingsShowsTheFailureEvenIfTheUpdateRowGoesAway() = runTest {
+        userData.setFilterMethod(FilterMethod.Root)
+        moduleInstalled = true
+        installFailure = AbdException.RootStartFailed(LoadFailure.RootStopAndCleanupFailed)
+        showSettings()
+        viewModel.updateRootMode()
+        assertEquals(ModuleUpdate.Failed(LoadFailure.RootStopAndCleanupFailed), viewModel.uiState.value.update)
+        assertEquals(li.mercury.adblocker.core.ui.R.string.core_ui_failure_root_stop_and_cleanup_text, takeMessageText())
+    }
+
+    @Test
+    fun givenOldRulesCannotBeRemoved_whenRestarting_thenSettingsExplainsTheFailure() = runTest {
+        userData.setFilterMethod(FilterMethod.Root)
+        showSettings()
+        startResult = Result.failure(AbdException.RootStartFailed(LoadFailure.RootCleanupFailed))
+        viewModel.restartService()
+        assertEquals(li.mercury.adblocker.core.ui.R.string.core_ui_failure_root_cleanup_text, takeMessageText())
+    }
+
+    @Test
     fun aRestartDistinguishesADisabledModuleAndATimeoutFromSuccess() = runTest {
         userData.setFilterMethod(FilterMethod.Root)
         showSettings()

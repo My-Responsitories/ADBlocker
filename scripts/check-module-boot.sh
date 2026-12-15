@@ -18,7 +18,8 @@ set -eu
 if [ "$#" -eq 0 ]; then
     result=0
     for scenario in pending-read pending-write pending-clear disabled disable-marker guard-write guard-clear \
-        boot-completes completed-clear stop-fails data-fails supervisor-write supervisor-gate unhook-no-log \
+        boot-completes completed-clear stop-fails cleanup-fails both-fail busy missing-tool still-busy standalone-stop \
+        data-fails supervisor-write supervisor-gate unhook-no-log \
         daemon-write basename-stat successor-pids stop-child action-pid; do
         sh "$0" "$scenario" || result=1
     done
@@ -49,6 +50,17 @@ cat >"$module/bin/abd" <<'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >>"$FIXTURE/calls"
 case "$SCENARIO:$*" in
+    stop-fails:module-stop | both-fail:module-stop) exit 1 ;;
+    cleanup-fails:unhook | both-fail:unhook)
+        echo private-output >&2
+        exit 71 ;;
+    still-busy:unhook) exit 91 ;;
+    busy:unhook | missing-tool:unhook)
+        if [ ! -e "$FIXTURE/retried" ]; then
+            touch "$FIXTURE/retried"
+            [ "$SCENARIO" = busy ] && exit 91
+            exit 81
+        fi ;;
     successor-pids:run)
         printf '87654\n' >"$FIXTURE/data/supervisor.pid"
         printf '87655\n' >"$FIXTURE/data/abd.pid" ;;
@@ -57,7 +69,7 @@ case "$SCENARIO:$*" in
         touch "$FIXTURE/child-ready"
         while :; do sleep 1; done ;;
 esac
-test "$SCENARIO:$*" != stop-fails:module-stop
+exit 0
 EOF
 cat >"$fixture/tools/cat" <<'EOF'
 #!/bin/sh
@@ -101,6 +113,8 @@ no_start() {
 service_fails() {
     if sh "$@" "$module/service.sh" >"$fixture/output" 2>&1; then
         fail "service succeeded"
+    else
+        code=$?
     fi
     no_start
 }
@@ -172,10 +186,49 @@ case "$SCENARIO" in
         done
         fail "the background boot waiter did not report the failed cleanup"
         ;;
-    stop-fails)
+    standalone-stop)
+        (unset MODDIR; sh -eu "$module/stop.sh") || fail "standalone stop failed"
+        printf '%s\n' module-stop unhook | cmp - "$fixture/calls" || fail "incomplete standalone cleanup"
+        ;;
+    stop-fails | cleanup-fails | both-fail | still-busy)
+        if [ "$SCENARIO" = still-busy ]; then
+            dd if=/dev/zero of="$data/abd.log" bs=1024 count=1025 2>/dev/null
+        fi
         service_fails -e
-        printf '%s\n' module-stop unhook | cmp - "$fixture/calls" ||
-            fail "unhook did not run after module-stop failed"
+        if [ "$SCENARIO" = still-busy ]; then
+            test -e "$data/abd.log.old" || fail "failed startups did not rotate the log"
+        fi
+        case "$SCENARIO" in
+            stop-fails) expected=30 ;;
+            cleanup-fails | still-busy) expected=31 ;;
+            both-fail) expected=32 ;;
+        esac
+        test "$code" = "$expected" || fail "unexpected exit $code"
+        {
+            printf '%s\n' module-stop unhook
+            if [ "$SCENARIO" = still-busy ]; then echo unhook; fi
+        } | cmp - "$fixture/calls" || fail "incorrect cleanup attempts"
+        if [ "$code" != 31 ]; then
+            grep -q 'module-stop failed' "$data/abd.log" || fail "missing stop error"
+        fi
+        if [ "$code" != 30 ]; then
+            grep -q 'unhook failed' "$data/abd.log" || fail "missing cleanup error"
+        fi
+        if grep -q private-output "$data/abd.log"; then fail "logged raw output"; fi
+        ;;
+    busy | missing-tool)
+        touch "$fixture/booted"
+        sh -e "$module/service.sh" >"$fixture/output" 2>&1 || fail "retry failed"
+        for attempt in 1 2 3 4 5; do
+            if grep -qx run "$fixture/calls" && [ ! -e "$data/supervisor.pid" ]; then
+                printf '%s\n' module-stop unhook unhook run unhook | cmp - "$fixture/calls" ||
+                    fail "more than cleanup was retried"
+                grep -q 'removing TCP capture, resource .*retrying once' "$data/abd.log" || fail "missing retry stage"
+                exit 0
+            fi
+            sleep 1
+        done
+        fail "the service did not recover"
         ;;
     data-fails)
         rmdir "$data"

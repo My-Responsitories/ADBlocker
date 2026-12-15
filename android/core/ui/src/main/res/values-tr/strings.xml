@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Ayarlar\'da root modunu kurun.</string>
     <string name="core_ui_failure_update_needed">Root modu güncellenmeli</string>
     <string name="core_ui_failure_update_needed_text">Ayarlar\'dan güncelleyin.</string>
+    <string name="core_ui_failure_root_start">Root modu başlatılamadı</string>
+    <string name="core_ui_failure_root_stop_text">Önceki filtreleme hizmeti durdurulamadı. Cihazı yeniden başlatıp tekrar deneyin.</string>
+    <string name="core_ui_failure_root_cleanup_text">Önceki ağ kuralları kaldırılamadı. Cihazı yeniden başlatıp tekrar deneyin.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Önceki filtreleme hizmeti durdurulamadı ve ağ kuralları kaldırılamadı. Cihazı yeniden başlatıp tekrar deneyin.</string>
     <string name="core_ui_failure_failed">Yüklenemedi</string>
     <string name="core_ui_failure_failed_text">Filtreleme hizmeti yanıt vermedi. Ayarlar\'dan durumunu kontrol edin.</string>
     <string name="core_ui_failure_timed_out">Zaman aşımı</string>

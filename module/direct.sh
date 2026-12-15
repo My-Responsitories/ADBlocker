@@ -56,16 +56,6 @@ set_perm_recursive() {
         find "$1" -type f -exec chmod "$5" {} +
 }
 
-# Stops the daemon of the installation about to be replaced, with the new
-# one's program: wherever the module is, its pid files are the same. The
-# rules are removed whatever became of the stopping, as in stop.sh.
-stop_installed() {
-    stopped=0
-    "$MODPATH/bin/abd" module-stop || stopped=1
-    "$MODPATH/bin/abd" unhook || stopped=1
-    return "$stopped"
-}
-
 # Puts what it reads into service.d, as the one script of ours there.
 # Written elsewhere first: a manager runs whatever it finds in service.d, a
 # half-written file included.
@@ -114,7 +104,8 @@ drop_direct() {
 # Replaces the module the app installed before, or installs the first.
 replace_direct() {
     if [ -e "$DIRECT" ]; then
-        stop_installed && drop_direct || abort "! Could not replace the installed module"
+        sh "$MODPATH/stop.sh" || exit "$?"
+        drop_direct || abort "! Could not replace the installed module"
     fi
     mv "$MODPATH" "$DIRECT" || abort "! Could not install the module"
     write_launcher || ui_print "! Could not register for boot; the app starts the daemon after a restart"
@@ -126,7 +117,7 @@ replace_direct() {
 update_module() {
     [ ! -e "$MODULE/remove" ] || abort "! The module is marked for removal in the root manager"
     [ ! -e "$UPDATE" ] || abort "! A module update is waiting for a restart"
-    stop_installed || abort "! Could not stop the installed module"
+    sh "$MODPATH/stop.sh" || exit "$?"
     for file in bin/abd $MODULE_FILES; do
         mv -f "$MODPATH/$file" "$MODULE/$file" || abort "! Could not replace the installed module"
     done
@@ -167,7 +158,14 @@ install() {
         replace_direct
         target=$DIRECT
     fi
-    start "$target" || ui_print "! Installed, but the daemon did not start"
+    start "$target" || {
+        code=$?
+        ui_print "! Installed, but the daemon did not start"
+        # The app would otherwise retry the whole startup after polling.
+        case "$code" in
+        30 | 31 | 32) exit "$code" ;;
+        esac
+    }
 }
 
 # The package manager's list of installed packages, replaced as a whole when

@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">請在「設定」中設定 root 模式。</string>
     <string name="core_ui_failure_update_needed">root 模式需要更新</string>
     <string name="core_ui_failure_update_needed_text">請在「設定」中更新。</string>
+    <string name="core_ui_failure_root_start">無法啟動 root 模式</string>
+    <string name="core_ui_failure_root_stop_text">無法停止原有的過濾服務。請重新啟動裝置後再試一次。</string>
+    <string name="core_ui_failure_root_cleanup_text">無法清除先前的網路規則。請重新啟動裝置後再試一次。</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">無法停止原有的過濾服務，也無法清除其網路規則。請重新啟動裝置後再試一次。</string>
     <string name="core_ui_failure_failed">載入失敗</string>
     <string name="core_ui_failure_failed_text">過濾服務未回應。請在「設定」中查看服務狀態。</string>
     <string name="core_ui_failure_timed_out">等待逾時</string>

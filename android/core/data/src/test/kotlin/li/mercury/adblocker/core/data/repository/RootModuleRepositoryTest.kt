@@ -27,6 +27,8 @@ import li.mercury.adblocker.core.data.protocol.parseStatus
 import li.mercury.adblocker.core.data.root.CommandResult
 import li.mercury.adblocker.core.data.root.RootShell
 import li.mercury.adblocker.core.data.root.script
+import li.mercury.adblocker.core.data.toLoadFailure
+import li.mercury.adblocker.core.model.LoadFailure
 import li.mercury.adblocker.core.model.ModuleState
 import li.mercury.adblocker.core.testing.TestUserDataRepository
 import li.mercury.adblocker.core.testing.unexpected
@@ -442,6 +444,31 @@ class RootModuleRepositoryTest {
         assertFailsWith<AbdException.TimedOut> { module.startDaemon() }
         assertEquals(listOf(direct.name), starts())
         assertTrue(checks > 1)
+    }
+
+    @Test
+    fun givenStartupCleanupFails_whenStarting_thenTheAppReportsTheStepWithoutPolling() = runTest {
+        installed(flashed)
+        val errors = mapOf(
+            30 to LoadFailure.RootStopFailed,
+            31 to LoadFailure.RootCleanupFailed,
+            32 to LoadFailure.RootStopAndCleanupFailed,
+        )
+        for ((code, expected) in errors) {
+            flashed.script("service.sh", "echo private-output >&2; exit $code")
+            val error = assertFailsWith<AbdException.RootStartFailed> { module.startDaemon() }
+            assertEquals(expected, error.toLoadFailure())
+            assertFalse(error.message.orEmpty().contains("private-output"))
+        }
+        assertEquals(0, checks)
+    }
+
+    @Test
+    fun givenAnUpdateCannotRemoveOldRules_whenInstalling_thenSetupReportsTheCleanupFailure() = runTest {
+        installer = { CommandResult(false, 31, "! private-output", "") }
+        val error = assertFailsWith<AbdException.RootStartFailed> { module.installBundled() }
+        assertEquals(LoadFailure.RootCleanupFailed, error.toLoadFailure())
+        assertEquals(0, checks)
     }
 
     @Test

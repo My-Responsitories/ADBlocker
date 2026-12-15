@@ -38,7 +38,15 @@ impl Jump {
 
 fn single(tools: &mut dyn Tools, tool: &str, action: &[&str]) -> anyhow::Result<i32> {
     let args: Vec<&str> = ["-w", LOCK_WAIT].iter().chain(action).copied().collect();
-    tools.run(tool, &args, "")
+    match tools.run(tool, &args, "")? {
+        // xtables reports a resource problem (including a busy lock) with 4.
+        4 => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("{tool} resource unavailable (4)"),
+        )
+        .into()),
+        code => Ok(code),
+    }
 }
 
 /// Writes the chains of `text` in one restore, then links each of

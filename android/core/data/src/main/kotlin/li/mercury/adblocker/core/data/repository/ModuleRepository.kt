@@ -39,6 +39,7 @@ import li.mercury.adblocker.core.data.root.ModulePaths.PENDING_UPDATE_DIR
 import li.mercury.adblocker.core.data.root.RootShell
 import li.mercury.adblocker.core.data.root.shellQuoted
 import li.mercury.adblocker.core.data.transport.RootTransport
+import li.mercury.adblocker.core.model.LoadFailure
 import li.mercury.adblocker.core.model.ModuleState
 import java.io.IOException
 import java.io.InputStream
@@ -262,6 +263,7 @@ internal class RootModuleRepository(
 
     override suspend fun installBundled(): Boolean {
         val result = rootShell.run(installCommand(context.applicationInfo.sourceDir), label = "module install", timeoutSeconds = INSTALL_TIMEOUT_SECONDS)
+        checkStartup(result.code)
         if (!result.isSuccess) throw AbdException.CommandFailed(installerMessage(result.output))
         // The installer leaves the module in use: one that is not this
         // app's now was not installed.
@@ -332,10 +334,22 @@ internal class RootModuleRepository(
             "$LOCATE; if [ -f $script ]; then sh $script </dev/null >/dev/null 2>&1; else echo 'service.sh not found'; false; fi",
             label = "daemon start",
         )
+        checkStartup(result.code)
         if (!result.isSuccess) throw AbdException.CommandFailed(result.output)
         if (awaitRunning(abd)) return true
         if (disabledOrRemoved()) return false
         throw AbdException.TimedOut()
+    }
+
+    // stop.sh also runs before the installer replaces an existing module.
+    private fun checkStartup(code: Int) {
+        val reason = when (code) {
+            30 -> LoadFailure.RootStopFailed
+            31 -> LoadFailure.RootCleanupFailed
+            32 -> LoadFailure.RootStopAndCleanupFailed
+            else -> return
+        }
+        throw AbdException.RootStartFailed(reason)
     }
 
     override suspend fun turnOnAgain(): Boolean {

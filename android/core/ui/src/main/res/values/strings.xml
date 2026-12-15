@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Set up root mode in Settings.</string>
     <string name="core_ui_failure_update_needed">Root mode needs an update</string>
     <string name="core_ui_failure_update_needed_text">Update it in Settings.</string>
+    <string name="core_ui_failure_root_start">Couldn’t start root mode</string>
+    <string name="core_ui_failure_root_stop_text">Couldn’t stop the previous filtering service. Restart the device and try again.</string>
+    <string name="core_ui_failure_root_cleanup_text">Couldn’t remove the previous network rules. Restart the device and try again.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Couldn’t stop the previous filtering service or remove its network rules. Restart the device and try again.</string>
     <string name="core_ui_failure_failed">Loading failed</string>
     <string name="core_ui_failure_failed_text">The filtering service did not respond. Check its status in Settings.</string>
     <string name="core_ui_failure_timed_out">Timed out</string>

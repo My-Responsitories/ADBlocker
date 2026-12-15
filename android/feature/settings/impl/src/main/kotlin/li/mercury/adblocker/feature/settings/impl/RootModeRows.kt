@@ -38,11 +38,13 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import li.mercury.adblocker.core.data.repository.ModuleUpdate
 import li.mercury.adblocker.core.designsystem.icon.AdbIcons
+import li.mercury.adblocker.core.model.LoadFailure
 import li.mercury.adblocker.core.model.ModuleState
 import li.mercury.adblocker.core.ui.Reveal
 import li.mercury.adblocker.core.ui.SectionHeader
 import li.mercury.adblocker.core.ui.SegmentedGroup
 import li.mercury.adblocker.core.ui.SegmentedItem
+import li.mercury.adblocker.core.ui.failureTextResource
 import li.mercury.adblocker.core.ui.relativeTime
 
 /** What the rows about root mode do. */
@@ -99,6 +101,11 @@ private fun restartNoticeRow(service: ServiceInfo): RootRow? {
     }
 }
 
+internal fun ModuleUpdate.Failed.startFailureText(): Int? = when (failure) {
+    LoadFailure.RootStopFailed, LoadFailure.RootCleanupFailed, LoadFailure.RootStopAndCleanupFailed -> failureTextResource(failure)
+    else -> null
+}
+
 @Composable
 private fun rootModuleNoticeRow(state: SettingsUiState, actions: RootActions): RootRow? {
     val service = state.service
@@ -112,7 +119,7 @@ private fun rootModuleNoticeRow(state: SettingsUiState, actions: RootActions): R
             stringResource(
                 when (update) {
                     ModuleUpdate.Updating -> R.string.feature_settings_root_updating
-                    is ModuleUpdate.Failed -> R.string.feature_settings_root_update_failed
+                    is ModuleUpdate.Failed -> update.startFailureText() ?: R.string.feature_settings_root_update_failed
                     ModuleUpdate.Idle -> R.string.feature_settings_root_update_text
                 },
             ),

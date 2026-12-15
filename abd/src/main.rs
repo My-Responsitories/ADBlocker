@@ -31,6 +31,7 @@
 mod abx;
 mod android;
 mod capture;
+mod cleanup;
 mod cli;
 mod daemon;
 mod dns;
@@ -72,7 +73,9 @@ fn main() -> Result<()> {
     }
     // Network cleanup must work even if the data directory is inaccessible.
     if args == ["unhook"] {
-        return unhook();
+        // Withdraw both sets of routing rules before waiting for table locks.
+        let steps = [dns::withdraw(), rules::unhook(), dns::clear()];
+        std::process::exit(cleanup::report(steps));
     }
     // Use only the system's locale and time zone settings for regional
     // defaults. No permission, network lookup, logging or storage of
@@ -91,6 +94,11 @@ fn main() -> Result<()> {
     }
     let data = std::env::var("ABD_DATA").unwrap_or_else(|_| paths::DATA.to_owned());
     let paths = Paths::new(Path::new(&data));
+    // Stopping only needs the pid files. It must still work when the
+    // directory cannot be created or its permissions cannot be changed.
+    if args == ["module-stop"] {
+        return lifecycle::stop(&paths);
+    }
     make_private_data_dir(&data)?;
 
     let done = match args.as_slice() {
@@ -130,7 +138,6 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        ["module-stop"] => lifecycle::stop(&paths),
         ["reload"] => {
             lifecycle::reload(&paths);
             Ok(())
@@ -144,16 +151,6 @@ fn main() -> Result<()> {
         std::process::exit(2);
     }
     done
-}
-
-/// Removes the rules of both captures from any state, with no daemon
-/// running. The lookup rules need no lock and go first, with the TCP
-/// routes, before anything waits for the packet filter's.
-fn unhook() -> Result<()> {
-    let withdrawn = dns::withdraw();
-    let tcp = rules::unhook();
-    let lookups = dns::clear();
-    withdrawn.and(tcp).and(lookups)
 }
 
 fn make_private_data_dir(data: &str) -> Result<()> {

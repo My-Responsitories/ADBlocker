@@ -79,7 +79,8 @@ fn disarm(tools: &mut dyn Tools, family: Family) -> anyhow::Result<()> {
 pub(super) fn disarm_all(tools: &mut dyn Tools) -> anyhow::Result<()> {
     let gate = tools.set_gate(false);
     let results = Family::BOTH.map(|family| disarm(tools, family));
-    gate.and(results.into_iter().collect())
+    let [v4, v6] = results;
+    crate::cleanup::finish([gate, v4, v6])
 }
 
 pub(super) fn remove_route(tools: &mut dyn Tools, family: Family) {

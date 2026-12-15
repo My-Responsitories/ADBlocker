@@ -73,6 +73,7 @@ import li.mercury.adblocker.core.model.UserData
 import li.mercury.adblocker.core.model.VpnStatus
 import li.mercury.adblocker.core.ui.MessageQueue
 import li.mercury.adblocker.core.ui.UiMessage
+import li.mercury.adblocker.core.ui.failureTextResource
 import java.time.Instant
 import javax.inject.Inject
 
@@ -389,7 +390,12 @@ class OverviewViewModel @Inject constructor(
 
     private fun act(block: suspend () -> Unit) {
         viewModelScope.launchCatching("overview action", onFailure = { e ->
-            messages.show(UiMessage(if (e is AbdException.TimedOut) R.string.feature_overview_service_timeout else R.string.feature_overview_action_failed))
+            val text = when (e) {
+                is AbdException.RootStartFailed -> failureTextResource(e.failure)
+                is AbdException.TimedOut -> R.string.feature_overview_service_timeout
+                else -> R.string.feature_overview_action_failed
+            }
+            messages.show(UiMessage(text))
         }) {
             block()
         }

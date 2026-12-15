@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">「設定」で root モードを設定してください。</string>
     <string name="core_ui_failure_update_needed">root モードの更新が必要</string>
     <string name="core_ui_failure_update_needed_text">「設定」で更新してください。</string>
+    <string name="core_ui_failure_root_start">root モードを開始できませんでした</string>
+    <string name="core_ui_failure_root_stop_text">前のフィルタリングサービスを停止できませんでした。端末を再起動してからもう一度お試しください。</string>
+    <string name="core_ui_failure_root_cleanup_text">以前のネットワークルールを削除できませんでした。端末を再起動してからもう一度お試しください。</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">前のフィルタリングサービスを停止できず、ネットワークルールも削除できませんでした。端末を再起動してからもう一度お試しください。</string>
     <string name="core_ui_failure_failed">読み込めませんでした</string>
     <string name="core_ui_failure_failed_text">フィルタリングサービスが応答しませんでした。「設定」で状態を確認してください。</string>
     <string name="core_ui_failure_timed_out">タイムアウト</string>

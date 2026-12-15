@@ -78,10 +78,14 @@ impl Process {
             )
         };
         if result < 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+            let error = io::Error::last_os_error();
+            // The process can exit between the identity check and the signal.
+            // stop_one still waits for this pidfd to confirm the exit.
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(error);
+            }
         }
+        Ok(())
     }
 }
 
@@ -361,6 +365,16 @@ mod tests {
 
         assert!(stop(&paths).is_err());
         assert!(!paths.pid().exists());
+    }
+
+    #[test]
+    fn a_process_that_exits_just_before_the_stop_signal_is_already_stopped() {
+        let _guard = crate::test_forks::forking();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let process = Process::open(child.id() as i32).unwrap();
+        child.wait().unwrap();
+        process.signal(libc::SIGTERM).unwrap();
+        assert!(process.exited(0).unwrap());
     }
 
     #[test]

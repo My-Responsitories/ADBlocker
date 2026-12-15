@@ -284,16 +284,14 @@ pub fn clear() -> anyhow::Result<()> {
         // Without netlink our routing rules cannot be seen gone, but the
         // TPROXY rules go all the same, as after a failed withdrawal.
         Err(error) => {
-            let removed: anyhow::Result<()> = rules::remove_tproxy(&mut crate::rules::System)
-                .into_iter()
-                .collect();
-            removed.and(Err(error).context("opening rtnetlink"))
+            let [v4, v6] = rules::remove_tproxy(&mut crate::rules::System);
+            crate::cleanup::finish([v4, v6, Err(error).context("opening rtnetlink")])
         }
     };
     let routes = Netlink::open()
         .context("opening rtnetlink")
         .and_then(|mut netlink| remove_routes(&mut netlink));
-    chains.and(routes)
+    crate::cleanup::finish([chains, routes])
 }
 
 /// The table's routes and the device they go through.
@@ -305,8 +303,8 @@ fn remove_routes(netlink: &mut Netlink) -> anyhow::Result<()> {
         _ => Ok(()),
     });
     let device = remove_device(netlink);
-    let routes: anyhow::Result<()> = routes.into_iter().collect();
-    routes.and(device)
+    let [v4, v6] = routes;
+    crate::cleanup::finish([v4, v6, device])
 }
 
 #[cfg(test)]

@@ -545,6 +545,10 @@ limits.
 
 ## Failing open
 
+- Before starting a new daemon, the module stops the previous one and
+  removes its network rules. It retries cleanup once if a system resource
+  is missing or busy. If either step fails, the module logs which step
+  failed and leaves the new daemon stopped.
 - The daemon starts listening and prepares both the rules and the capture
   routes before enabling the quota. If it stops, the supervisor writes zero
   to the quota through `/proc/net/xt_quota/`, which stops TCP marking at

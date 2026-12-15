@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">Richte den root-Modus in den Einstellungen ein.</string>
     <string name="core_ui_failure_update_needed">root-Modus muss aktualisiert werden</string>
     <string name="core_ui_failure_update_needed_text">Aktualisiere ihn in den Einstellungen.</string>
+    <string name="core_ui_failure_root_start">root-Modus konnte nicht gestartet werden</string>
+    <string name="core_ui_failure_root_stop_text">Der bisherige Filterdienst konnte nicht beendet werden. Starte das Gerät neu und versuche es noch einmal.</string>
+    <string name="core_ui_failure_root_cleanup_text">Die bisherigen Netzwerkregeln konnten nicht entfernt werden. Starte das Gerät neu und versuche es noch einmal.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">Der bisherige Filterdienst konnte nicht beendet und seine Netzwerkregeln konnten nicht entfernt werden. Starte das Gerät neu und versuche es noch einmal.</string>
     <string name="core_ui_failure_failed">Laden fehlgeschlagen</string>
     <string name="core_ui_failure_failed_text">Der Filterdienst hat nicht geantwortet. Prüfe seinen Status in den Einstellungen.</string>
     <string name="core_ui_failure_timed_out">Zeitlimit überschritten</string>

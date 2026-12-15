@@ -21,7 +21,7 @@
 set -eu
 if [ "$#" -eq 0 ]; then
     result=0
-    for scenario in install install-unsupported reinstall boot boot-implausible-list boot-unreadable-list \
+    for scenario in install install-cleanup-fails install-unsupported reinstall reinstall-not-stopped boot boot-implausible-list boot-unreadable-list \
         boot-app-gone boot-disabled boot-yields boot-pending-module remove remove-fails remove-refused \
         remove-leftover remove-leftover-reinstall remove-leftover-module started-by-another-name \
         remove-not-stopped boot-app-gone-not-stopped remove-incomplete boot-app-gone-incomplete \
@@ -77,6 +77,7 @@ printf '%s %s\n' "$where" "$*" >>"$FIXTURE/calls"
 case "$SCENARIO:$*" in
     # The copies of the stores are kept while apps have them mounted.
     remove-leftover*:'trust remove') exit 3 ;;
+    install-cleanup-fails:unhook) exit 71 ;;
     # A daemon that would not end.
     *-not-stopped:module-stop) [ ! -e "$FIXTURE/installed" ] || exit 1 ;;
 esac
@@ -311,6 +312,25 @@ case "$SCENARIO" in
         test ! -e "$direct/disable" || fail "installing again left the module turned off"
         test ! -e "$direct.gone" || fail "the module that was replaced is still there"
         test -x "$launcher" || fail "nothing starts the module at boot"
+        staged_nothing
+        ;;
+    install-cleanup-fails)
+        code=0
+        direct_sh install "$fixture/module.zip" || code=$?
+        test "$code" = 31 || fail "the installer hid a startup failure"
+        test -x "$direct/bin/abd" || fail "the module was not installed"
+        printf '%s\n' "direct module-stop" "direct unhook" | cmp - "$fixture/calls" ||
+            fail "the installer repeated startup"
+        staged_nothing
+        ;;
+    reinstall-not-stopped)
+        installed_by_app
+        touch "$direct/disable"
+        code=0
+        direct_sh install "$fixture/module.zip" || code=$?
+        test "$code" = 30 || fail "the installer lost the stop failure"
+        stopped_first
+        test -e "$direct/disable" || fail "the installer replaced a running module"
         staged_nothing
         ;;
     reinstall-incomplete)

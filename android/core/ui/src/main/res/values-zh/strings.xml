@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">请在“设置”中启用 root 模式。</string>
     <string name="core_ui_failure_update_needed">root 模式需要更新</string>
     <string name="core_ui_failure_update_needed_text">请在“设置”中更新。</string>
+    <string name="core_ui_failure_root_start">无法启动 root 模式</string>
+    <string name="core_ui_failure_root_stop_text">无法停止原有的过滤服务。请重启设备后重试。</string>
+    <string name="core_ui_failure_root_cleanup_text">无法清除之前的网络规则。请重启设备后重试。</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">无法停止原有的过滤服务，也无法清除其网络规则。请重启设备后重试。</string>
     <string name="core_ui_failure_failed">加载失败</string>
     <string name="core_ui_failure_failed_text">过滤服务没有响应。请在“设置”中查看其状态。</string>
     <string name="core_ui_failure_timed_out">响应超时</string>

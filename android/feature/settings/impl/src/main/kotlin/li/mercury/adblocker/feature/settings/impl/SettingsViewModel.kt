@@ -73,6 +73,7 @@ import li.mercury.adblocker.core.model.UserscriptSummary
 import li.mercury.adblocker.core.model.VpnStatus
 import li.mercury.adblocker.core.ui.MessageQueue
 import li.mercury.adblocker.core.ui.UiMessage
+import li.mercury.adblocker.core.ui.failureTextResource
 import li.mercury.adblocker.core.ui.vpnTransferMessages
 import javax.inject.Inject
 import kotlin.reflect.KProperty1
@@ -298,8 +299,14 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             service.update { it.copy(busy = true, switchingToRoot = true) }
             try {
-                val switched = suspendRunCatching("root switch") { setUpAndSwitch() }.getOrDefault(false)
-                messages.show(UiMessage(if (switched) R.string.feature_settings_switched_to_root else R.string.feature_settings_switch_root_pending))
+                val result = suspendRunCatching("root switch") { setUpAndSwitch() }
+                val error = result.exceptionOrNull()
+                val message = when {
+                    error is AbdException.RootStartFailed -> failureTextResource(error.failure)
+                    result.getOrDefault(false) -> R.string.feature_settings_switched_to_root
+                    else -> R.string.feature_settings_switch_root_pending
+                }
+                messages.show(UiMessage(message))
             } finally {
                 service.update { it.copy(busy = false, switchingToRoot = false) }
                 refresh()
@@ -451,7 +458,10 @@ class SettingsViewModel @Inject constructor(
             service.update { it.copy(busy = true) }
             try {
                 updater.update()
-                if (updater.state.value == ModuleUpdate.Idle) messages.show(UiMessage(R.string.feature_settings_root_updated))
+                val update = updater.state.value
+                if (update == ModuleUpdate.Idle) messages.show(UiMessage(R.string.feature_settings_root_updated))
+                // A successful replacement can hide the update row even if startup failed.
+                if (update is ModuleUpdate.Failed) update.startFailureText()?.let { messages.show(UiMessage(it)) }
             } finally {
                 service.update { it.copy(busy = false) }
                 refresh()
@@ -475,7 +485,10 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             service.update { it.copy(busy = true).mark(RootTask.Running) }
             try {
-                val outcome = if (suspendRunCatching("root mode") { work() }.isSuccess) RootTask.Idle else RootTask.Failed
+                val result = suspendRunCatching("root mode") { work() }
+                val error = result.exceptionOrNull()
+                if (error is AbdException.RootStartFailed) showWriteFailure(error)
+                val outcome = if (result.isSuccess) RootTask.Idle else RootTask.Failed
                 val installation = readInstallation()
                 service.update { installation.applyTo(it).mark(outcome) }
             } finally {

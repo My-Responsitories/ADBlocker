@@ -33,6 +33,10 @@ enum class LoadFailure {
     /** A command took longer than it may, and was stopped. */
     TimedOut,
 
+    RootStopFailed,
+    RootCleanupFailed,
+    RootStopAndCleanupFailed,
+
     /** A command failed for another reason. */
     Failed,
 }

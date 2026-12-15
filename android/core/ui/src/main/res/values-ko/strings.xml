@@ -21,6 +21,10 @@
     <string name="core_ui_failure_module_missing_text">설정에서 root 모드를 설정하세요.</string>
     <string name="core_ui_failure_update_needed">root 모드 업데이트 필요</string>
     <string name="core_ui_failure_update_needed_text">설정에서 업데이트하세요.</string>
+    <string name="core_ui_failure_root_start">root 모드를 시작할 수 없습니다</string>
+    <string name="core_ui_failure_root_stop_text">기존 필터링 서비스를 중지할 수 없습니다. 기기를 다시 시작한 후 다시 시도하세요.</string>
+    <string name="core_ui_failure_root_cleanup_text">이전 네트워크 규칙을 삭제할 수 없습니다. 기기를 다시 시작한 후 다시 시도하세요.</string>
+    <string name="core_ui_failure_root_stop_and_cleanup_text">기존 필터링 서비스를 중지할 수 없고 네트워크 규칙도 삭제할 수 없습니다. 기기를 다시 시작한 후 다시 시도하세요.</string>
     <string name="core_ui_failure_failed">로드 실패</string>
     <string name="core_ui_failure_failed_text">필터링 서비스가 응답하지 않았습니다. 설정에서 상태를 확인하세요.</string>
     <string name="core_ui_failure_timed_out">시간 초과</string>
