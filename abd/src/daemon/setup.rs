@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use super::capture_rules::CaptureRules;
 use crate::paths::Paths;
 use crate::processes::cgroup::default_roots;
-use crate::{capture, dns, mounts, rules, sockdiag, system_roots, trust, watch};
+use crate::{capture, dns, mounts, rules, sockdiag, system_roots, trust, watch, xtbpf};
 
 pub(super) struct Signals {
     pub(super) term: Signal,
@@ -46,7 +46,7 @@ pub(super) struct Setup {
     pub(super) signals: Signals,
 }
 
-pub(super) fn open(paths: &Paths) -> Result<Setup> {
+pub(super) fn open(paths: &Paths, bpf: Option<xtbpf::XtBpf>) -> Result<Setup> {
     state::started();
     let verbose = std::env::var_os("ABD_VERBOSE").is_some();
     // Made here, with the mode of everything else, rather than by whoever
@@ -69,7 +69,10 @@ pub(super) fn open(paths: &Paths) -> Result<Setup> {
     relay::kernel_splices();
     let (v4, v6, port) = capture::listeners()?;
 
-    let rules = CaptureRules::new(rules::Rules::start(port)?, dns::Dns::start(&ctx));
+    let rules = CaptureRules::new(
+        rules::Rules::start(port, bpf.clone())?,
+        dns::Dns::start(&ctx, bpf),
+    );
 
     // Packet filter tools can wait for xtables. Keep accepting captures
     // while the serialized configuration task waits for them.

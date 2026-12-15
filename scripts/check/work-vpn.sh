@@ -146,23 +146,40 @@ pause_personal_while_work_is_retained() {
     adb shell "timeout 4 sh -c 'until test -s $files/probe-ready; do sleep 0.05; done'"
     daemon=$(adb shell "cat $DATA/abd.pid")
     [[ $daemon =~ ^[1-9][0-9]*$ ]] || die "no running daemon to check"
+    local rules='' bpf_mode=1
+    rules=$(adb shell "iptables -w 1 -t mangle -S $selector_chain" 2>/dev/null || true)
+    [[ $rules == *"-m bpf --object-pinned $pin_uid "* && $rules == *"-g $mark_chain"* ]] && bpf_mode=0
     hold_xtables_lock
     adb shell "$ABD app pause $PACKAGE --minutes 5"
-    for ((attempt = 0; attempt < 20; attempt++)); do
-        restore=$(pending_selector_restore "$daemon")
-        [[ -n $restore ]] && break
-        sleep 0.1
-    done
-    [[ -n $restore ]] || die "the healthy selector restore never reached the held xtables lock"
-    quota=$(adb shell "cat /proc/net/xt_quota/$capture_quota")
-    gate_for 4 || result=$?
-    during=$(adb shell "touch $files/probe-go;
-        timeout 2 sh -c 'until test -s $files/result; do sleep 0.05; done; cat $files/result'") || during="no answer during restore"
-    after=$(pending_selector_restore "$daemon")
-    release_lock
-    [[ $after == "$restore" ]] || die "the healthy selector restore did not stay pending for the work request"
-    expect "capture stays active while the healthy selector waits on xtables" "2 0" "$quota $result"
-    expect "work TCP and UDP/443 stay filtered while the personal pause waits" "403 - / error PortUnreachableException" "$during"
+    if ((bpf_mode == 0)); then
+        # xt_bpf updates uid_map directly without taking the xtables lock.
+        sleep 0.5
+        quota=$(adb shell "cat /proc/net/xt_quota/$capture_quota")
+        gate_for 4 || result=$?
+        during=$(adb shell "touch $files/probe-go;
+            timeout 2 sh -c 'until test -s $files/result; do sleep 0.05; done; cat $files/result'") || during="no answer during restore"
+        after=$(pending_selector_restore "$daemon")
+        release_lock
+        [[ -z $after ]] || die "xt_bpf pause unexpectedly blocked on the xtables lock"
+        expect "capture stays active while the xtables lock is held" "2 0" "$quota $result"
+        expect "work TCP and UDP/443 stay filtered while the personal pause runs under xt_bpf" "403 - / error PortUnreachableException" "$during"
+    else
+        for ((attempt = 0; attempt < 20; attempt++)); do
+            restore=$(pending_selector_restore "$daemon")
+            [[ -n $restore ]] && break
+            sleep 0.1
+        done
+        [[ -n $restore ]] || die "the healthy selector restore never reached the held xtables lock"
+        quota=$(adb shell "cat /proc/net/xt_quota/$capture_quota")
+        gate_for 4 || result=$?
+        during=$(adb shell "touch $files/probe-go;
+            timeout 2 sh -c 'until test -s $files/result; do sleep 0.05; done; cat $files/result'") || during="no answer during restore"
+        after=$(pending_selector_restore "$daemon")
+        release_lock
+        [[ $after == "$restore" ]] || die "the healthy selector restore did not stay pending for the work request"
+        expect "capture stays active while the healthy selector waits on xtables" "2 0" "$quota $result"
+        expect "work TCP and UDP/443 stay filtered while the personal pause waits" "403 - / error PortUnreachableException" "$during"
+    fi
     await_selected_uid "$uid" 1
     await_selected_uid "$work_uid" 0
     expect "the work rule remains active after the personal pause is applied" "403 -" "$(fetch "$vpn_target/abd-managed-blocked" "$profile_id")"

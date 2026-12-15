@@ -30,6 +30,10 @@ dns_table=$(dns_name TABLE)
 dns_pref=$(dns_name PREF)
 dns_device=$(dns_name DEVICE)
 dns_chain=$(dns_name CHAIN)
+dns_out_chain=$(dns_name OUT_CHAIN)
+dns_mark=$(sed -n 's/^pub const MARK_DNS: u32 = \(0x[0-9a-fA-F_]*\);$/\1/p' abd/src/capture.rs | tr -d '_')
+[[ $dns_mark =~ ^0x[0-9a-fA-F]+$ ]] || die "could not read MARK_DNS from abd/src/capture.rs"
+dns_fwmark=$(printf '0x%x/0x%x' $((dns_mark)) $((dns_mark | BYPASS)))
 # Every name under it is answered with the address in it.
 dns_zone=192.0.2.1.nip.io
 dns_real=192.0.2.1
@@ -38,19 +42,34 @@ root_look_up() {
     adb shell "ping -c 1 -W 1 $1 2>&1" | tr -d '\r' | sed -n 's/^PING [^ ]* (\([^)]*\)).*/\1/p'
 }
 
-# Whether a lookup rule of ours names the UID: 0 if one does, 1 if none.
+# Whether a lookup rule of ours covers the UID: 0 if a uidrange rule names it
+# or the shared xt_bpf MARK_DNS fwmark rule is armed, 1 if none. Because the
+# xt_bpf map is unpinned, the fwmark check cannot distinguish individual UIDs.
 dns_rule_for() {
     local rules
     rules=$(adb shell "ip rule show") || return 2
-    awk -v uid="$1" -v pref="$dns_pref:" -v table="$dns_table" '
+    awk -v uid="$1" -v pref="$dns_pref:" -v table="$dns_table" -v fwmark="$dns_fwmark" '
         $1 == pref && $NF == table {
-            for (i = 2; i < NF; i++) if ($i == "uidrange") {
-                split($(i + 1), bounds, "-")
-                if (uid >= bounds[1] && uid <= bounds[2]) found = 1
+            for (i = 2; i < NF; i++) {
+                if ($i == "uidrange") {
+                    split($(i + 1), bounds, "-")
+                    if (uid >= bounds[1] && uid <= bounds[2]) found = 1
+                }
+                if ($i == "fwmark" && tolower($(i + 1)) == fwmark) found = 1
             }
         }
         END { exit !found }
     ' <<<"$rules"
+}
+
+bpf_dot_enabled() {
+    local family=$1 tool=iptables expected_pin=$pin_dot_v4 rules
+    if [[ $family == 6 ]]; then
+        tool=ip6tables
+        expected_pin=$pin_dot_v6
+    fi
+    rules=$(adb shell "$tool -w 2 -t filter -S $dot_chain" 2>/dev/null | tr -d '\r') || return 1
+    grep -qF -- "-m bpf --object-pinned $expected_pin " <<<"$rules"
 }
 
 await_dns_rule() {
@@ -73,8 +92,12 @@ dns_leftovers() {
         [ -n \"\$(ip -6 route show table $dns_table 2>/dev/null)\" ] && echo route6
         iptables -w 5 -t mangle -S $dns_chain >/dev/null 2>&1 && echo chain
         ip6tables -w 5 -t mangle -S $dns_chain >/dev/null 2>&1 && echo chain6
+        iptables -w 5 -t mangle -S $dns_out_chain >/dev/null 2>&1 && echo out_chain
+        ip6tables -w 5 -t mangle -S $dns_out_chain >/dev/null 2>&1 && echo out_chain6
         iptables -w 5 -t mangle -S PREROUTING | grep -q $dns_chain && echo jump
         ip6tables -w 5 -t mangle -S PREROUTING | grep -q $dns_chain && echo jump6
+        iptables -w 5 -t mangle -S OUTPUT | grep -q $dns_out_chain && echo out_jump
+        ip6tables -w 5 -t mangle -S OUTPUT | grep -q $dns_out_chain && echo out_jump6
         ip link show $dns_device >/dev/null 2>&1 && echo device
         true" | tr -d '\r' | xargs
 }
@@ -171,8 +194,11 @@ check_dns() {
 }
 
 dot_rule_for() {
-    local target=$1 family=$2 tool=iptables output rules
-    if [[ $family == 6 ]]; then tool=ip6tables; fi
+    local target=$1 family=$2 tool=iptables expected_pin=$pin_dot_v4 output rules
+    if [[ $family == 6 ]]; then
+        tool=ip6tables
+        expected_pin=$pin_dot_v6
+    fi
     output=$(adb shell "$tool -w 2 -t filter -S OUTPUT" 2>&1 | tr -d '\r') || return 2
     rules=$(adb shell "$tool -w 2 -t filter -S $dot_chain" 2>&1 | tr -d '\r') || {
         if [[ $rules == *'No chain/target/match by that name'* ]]; then return 1; fi
@@ -189,20 +215,21 @@ dot_rule_for() {
         }
         END { exit !found }
     ' <<<"$output" || return 1
-    awk -v uid="$target" -v chain="$dot_chain" -v quota="$capture_quota" '
+    awk -v uid="$target" -v chain="$dot_chain" -v quota="$capture_quota" -v pin="$expected_pin" '
         $1 == "-A" && $2 == chain {
-            tcp = 0; owner = 0; gated = 0; reject = 0; rst = 0
+            tcp = 0; owner = 0; bpf = 0; gated = 0; reject = 0; rst = 0
             for (i = 3; i <= NF; i++) {
                 if ($i == "-p" && $(i + 1) == "tcp" && $(i - 1) != "!") tcp = 1
                 if ($i == "--uid-owner") {
                     n = split($(i + 1), bounds, "-")
                     if (uid >= bounds[1] && uid <= bounds[n]) owner = 1
                 }
+                if ($i == "-m" && $(i + 1) == "bpf" && $(i + 2) == "--object-pinned" && $(i + 3) == pin) bpf = 1
                 if ($i == "--name" && $(i + 1) == quota) gated = 1
                 if ($i == "-j" && $(i + 1) == "REJECT") reject = 1
                 if ($i == "--reject-with" && $(i + 1) == "tcp-reset") rst = 1
             }
-            if (tcp && owner && gated && reject && rst) found = 1
+            if (tcp && (owner || bpf) && gated && reject && rst) found = 1
         }
         END { exit !found }
     ' <<<"$rules"
@@ -224,9 +251,13 @@ dot_reject_packets() {
     if [[ $family == 6 ]]; then tool=ip6tables; fi
     adb shell "$tool -w 2 -t filter -L $dot_chain -v -n -x" | tr -d '\r' | awk -v uid="$target" '
         $3 == "REJECT" && $0 ~ /reject-with tcp-reset/ {
-            for (i = 1; i < NF; i++) if ($i == "UID" && $(i + 1) == "match") {
-                n = split($(i + 2), bounds, "-")
-                if (uid >= bounds[1] && uid <= bounds[n]) sum += $1
+            if ($0 ~ /match bpf pinned/) {
+                sum += $1
+            } else {
+                for (i = 1; i < NF; i++) if ($i == "UID" && $(i + 1) == "match") {
+                    n = split($(i + 2), bounds, "-")
+                    if (uid >= bounds[1] && uid <= bounds[n]) sum += $1
+                }
             }
         }
         END { print sum + 0 }
@@ -253,14 +284,23 @@ check_dot_853() {
     dns_modified=1
     adb shell "$ABD dns set --block-dot-853 off"
     for family in "${capture_families[@]}"; do
-        await_dot_rule "$uid" "$family" 1
+        if ! bpf_dot_enabled "$family"; then
+            await_dot_rule "$uid" "$family" 1
+        fi
     done
+    if bpf_dot_enabled 4; then
+        before=$(dot_reject_packets "$uid" 4)
+        fetch http://192.0.2.1:853/ >/dev/null || true
+        after=$(dot_reject_packets "$uid" 4)
+        expect "outbound TCP 853 is not reset while disabled" \
+            "yes" "$( ((after == before)) && echo yes || echo "$after (was $before)" )"
+    fi
 
     adb shell "$ABD dns set --block-dot-853 on"
     for family in "${capture_families[@]}"; do
         if [[ " ${dot_families[*]} " == *" $family "* ]]; then
             await_dot_rule "$uid" "$family" 0
-        else
+        elif ! bpf_dot_enabled "$family"; then
             await_dot_rule "$uid" "$family" 1
         fi
     done
@@ -275,8 +315,17 @@ check_dot_853() {
         "yes" "$( ((after > before)) && echo yes || echo "$after (was $before)" )"
     adb shell "$ABD dns set --block-dot-853 off"
     for family in "${capture_families[@]}"; do
-        await_dot_rule "$uid" "$family" 1
+        if ! bpf_dot_enabled "$family"; then
+            await_dot_rule "$uid" "$family" 1
+        fi
     done
+    if bpf_dot_enabled 4; then
+        before=$(dot_reject_packets "$uid" 4)
+        fetch http://192.0.2.1:853/ >/dev/null || true
+        after=$(dot_reject_packets "$uid" 4)
+        expect "outbound TCP 853 is no longer reset after disabling" \
+            "yes" "$( ((after == before)) && echo yes || echo "$after (was $before)" )"
+    fi
     await_selected_uid "$uid" 0
 }
 

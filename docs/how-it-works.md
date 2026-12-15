@@ -21,8 +21,22 @@ the same filtering engine.
 
 Android identifies an app's sockets by its Linux user ID (UID), which also
 encodes the profile.
-The daemon matches selected UIDs with the kernel's standard packet-owner
-match. It combines adjacent selected UIDs into a range. A named shared UID
+When the kernel supports `xt_bpf` and `/sys/fs/bpf/netd_shared` is present,
+the daemon starts a short-lived single-threaded helper in `u:r:bpfloader:s0`
+before spawning worker threads. The helper creates two private BPF maps (a
+hash map of active app UIDs and a four-slot feature-gate array), pins five
+small socket-filter programs (`adblocker_uid`, `adblocker_dot_v4`,
+`adblocker_dot_v6`, `adblocker_dns_v4`, `adblocker_dns_v6`, mode `0440`
+`root:net_admin`) under `/sys/fs/bpf/netd_shared/`, and returns only the map
+file descriptors over an anonymous socket pair. The daemon then installs a
+single static `-m bpf --object-pinned` rule per chain and updates selected or
+paused UIDs and per-family DoT gates by mutating the private maps in place,
+without re-running `iptables-restore`. Pinned program paths stay on bpffs
+until every referencing chain is removed on shutdown or `abd unhook`, because
+legacy `iptables` re-validates pinned paths whenever any caller (including
+`netd`) updates a table. When `xt_bpf` cannot be set up, the daemon falls
+back to the kernel's standard packet-owner match (`-m owner`), combining
+adjacent selected UIDs into ranges. A named shared UID
 is one selection, identified by Android's shared user name and the profile
 serial. Its current members share the filtering mode, pause, activity and
 statistics. When another app joins, the saved group setting applies to it
@@ -65,18 +79,32 @@ daemon uses the kernel's TCP stack.
 ## Bringing the lookups to the daemon
 
 Android's resolver sends an app's DNS queries from sockets it assigns to
-the app. The packet filter sees these packets as root's, but policy
-routing sees the app's UID. For each range of active UIDs, the daemon adds
-routing rules for UDP and TCP port 53 that skip packets carrying its
-outgoing mark. The same rules catch queries an app sends itself. They lead
-to a routing table whose only route is local, through a TUN device that
-the daemon holds open and never reads, with `127.0.0.1` as the source (for
+the app. The standard packet-owner match sees these packets as root's,
+whereas policy routing and BPF's `bpf_get_socket_uid` see the app's socket
+UID (`sk->sk_uid`).
+
+When `xt_bpf` is active, DNS capture shares the private UID map and uses
+per-family DNS gates (`adblocker_dns_v4`, `adblocker_dns_v6`). A static
+mangle `OUTPUT` chain (`adb_dns_out`) skips the daemon's bypass mark and
+loopback destinations, matches port-53 traffic for active UIDs via `xt_bpf`,
+and sets a dedicated DNS mark (`MARK_DNS`). One fixed policy routing rule per
+address family (`pref 99`, table 234) routes marked lookups locally through
+a TUN device that the daemon holds open and never reads, delivering them to
+`PREROUTING` TPROXY (`adb_dns_in`) with the socket's original source address
+preserved. Adding, pausing, or removing apps updates only the BPF UID map,
+with no `ip rule` churn and no `iptables-restore` calls.
+
+Without `xt_bpf`, the daemon falls back to per-UID-range policy routing rules
+for UDP and TCP port 53 that skip packets carrying its outgoing mark. The
+same rules catch queries an app sends itself. They lead
+to a routing table whose only route is local, through the same un-read TUN
+device, with `127.0.0.1` as the source (for
 IPv6, a private address on the device, added as deprecated so that the
 kernel never picks it as the source of other traffic). The query arrives
 on the loopback interface, where TPROXY delivers it to the daemon by that
-source. The rules take only sockets with no address of their own yet or
+source. The fallback rules take only sockets with no address of their own yet or
 with the one the route gives: a socket that already has another address
-keeps its own route. Lookups over IPv6 are brought only while IPv6
+keeps its own route. In either mode, lookups over IPv6 are brought only while IPv6
 connections are.
 
 The daemon asks the kernel which UID owns the querying socket and which
@@ -130,9 +158,11 @@ usage counters, firewall rules and per-app VPN routes therefore see the
 original UID. A VPN configured to carry the news app's traffic can route
 the forwarded connection through the same tunnel.
 
-The module reserves separate mark bits for incoming and outgoing
-connections, outside the bits used by Android and known proxy modules.
-The outgoing mark keeps the daemon's connections out of its own listener.
+The module reserves separate mark bits for incoming TCP connections,
+incoming DNS lookups (`xt_bpf` mode), and outgoing bypass connections,
+outside the bits used by Android, OEM routing policies, and known proxy
+modules. The outgoing mark keeps the daemon's connections out of its own
+listener.
 
 ## Deciding from the ClientHello
 

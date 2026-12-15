@@ -20,6 +20,8 @@ use crate::{dns, rules};
 
 pub(super) trait TcpCapture {
     fn set_block_dot_853(&mut self, families: Option<rules::Families>);
+    fn using_bpf(&self) -> bool;
+    fn disable_bpf(&mut self) -> Result<()>;
     fn set(
         &mut self,
         uids: &BTreeSet<u32>,
@@ -32,6 +34,14 @@ pub(super) trait TcpCapture {
 impl TcpCapture for rules::Rules {
     fn set_block_dot_853(&mut self, families: Option<rules::Families>) {
         Self::set_block_dot_853(self, families);
+    }
+
+    fn using_bpf(&self) -> bool {
+        Self::using_bpf(self)
+    }
+
+    fn disable_bpf(&mut self) -> Result<()> {
+        Self::disable_bpf(self)
     }
 
     fn set(
@@ -50,6 +60,8 @@ impl TcpCapture for rules::Rules {
 
 pub(super) trait DnsCapture {
     fn active_families(&self, requested: rules::Families) -> Option<rules::Families>;
+    fn using_bpf(&self) -> bool;
+    fn disable_bpf(&mut self) -> Result<()>;
     fn set(&mut self, uids: &BTreeSet<u32>, families: rules::Families) -> bool;
     fn withdraw(&mut self) -> Result<()>;
     fn remove(&mut self) -> Result<()>;
@@ -58,6 +70,14 @@ pub(super) trait DnsCapture {
 impl DnsCapture for dns::Dns {
     fn active_families(&self, requested: rules::Families) -> Option<rules::Families> {
         Self::active_families(self, requested)
+    }
+
+    fn using_bpf(&self) -> bool {
+        Self::using_bpf(self)
+    }
+
+    fn disable_bpf(&mut self) -> Result<()> {
+        Self::disable_bpf(self)
     }
 
     fn set(&mut self, uids: &BTreeSet<u32>, families: rules::Families) -> bool {
@@ -128,9 +148,20 @@ impl<T: TcpCapture, D: DnsCapture> CaptureRules<T, D> {
             && self.dns_families == Some(families)
             && uids.is_subset(&self.dns_uids);
         let initial_dot = if dns_ready { dot_families } else { None };
+        let tcp_was_bpf = self.tcp.using_bpf();
         self.tcp.set_block_dot_853(initial_dot);
         let tcp = self.tcp.set(uids, families, owners);
+        if tcp_was_bpf && !self.tcp.using_bpf() {
+            let dns_cleaned = self.dns.disable_bpf();
+            if let Err(error) = &dns_cleaned {
+                eprintln!("dns: {error:#}");
+            }
+            if tcp.is_ok() && dns_cleaned.is_ok() {
+                crate::xtbpf::remove_pins();
+            }
+        }
         let lookups = if tcp.is_ok() { uids } else { &BTreeSet::new() };
+        let dns_was_bpf = self.dns.using_bpf();
         let dns_installed = self.dns.set(lookups, families);
         if dns_installed && !lookups.is_empty() {
             self.dns_uids = lookups.clone();
@@ -147,7 +178,17 @@ impl<T: TcpCapture, D: DnsCapture> CaptureRules<T, D> {
             } else {
                 None
             };
-            if final_dot != initial_dot {
+            let tcp_needs_fallback = dns_was_bpf && !self.dns.using_bpf() && self.tcp.using_bpf();
+            if tcp_needs_fallback {
+                let tcp_cleaned = self.tcp.disable_bpf();
+                if let Err(error) = &tcp_cleaned {
+                    eprintln!("rules: {error:#}");
+                }
+                if tcp_cleaned.is_ok() {
+                    crate::xtbpf::remove_pins();
+                }
+            }
+            if tcp_needs_fallback || final_dot != initial_dot {
                 self.tcp.set_block_dot_853(final_dot);
                 let updated = self.tcp.set(uids, families, rules::Owners::Confirmed);
                 if updated.is_err() {
@@ -193,6 +234,10 @@ mod tests {
         tcp_calls: usize,
         dns_ok: bool,
         dns_families: Option<Families>,
+        tcp_bpf: bool,
+        dns_bpf: bool,
+        tcp_fallback_on_set: bool,
+        dns_fallback_on_set: bool,
     }
 
     struct FakeTcp {
@@ -205,10 +250,24 @@ mod tests {
             self.dot = families;
         }
 
+        fn using_bpf(&self) -> bool {
+            self.log.borrow().tcp_bpf
+        }
+
+        fn disable_bpf(&mut self) -> Result<()> {
+            let mut log = self.log.borrow_mut();
+            log.tcp_bpf = false;
+            log.events.push("tcp disable_bpf".to_owned());
+            Ok(())
+        }
+
         fn set(&mut self, uids: &BTreeSet<u32>, families: Families, _owners: Owners) -> Result<()> {
             let mut log = self.log.borrow_mut();
             log.tcp_calls += 1;
             let call = log.tcp_calls;
+            if log.tcp_fallback_on_set && log.tcp_bpf {
+                log.tcp_bpf = false;
+            }
             log.events.push(format!(
                 "tcp uids={} families={families:?} dot={:?}",
                 uids.len(),
@@ -238,8 +297,22 @@ mod tests {
             }
         }
 
+        fn using_bpf(&self) -> bool {
+            self.log.borrow().dns_bpf
+        }
+
+        fn disable_bpf(&mut self) -> Result<()> {
+            let mut log = self.log.borrow_mut();
+            log.dns_bpf = false;
+            log.events.push("dns disable_bpf".to_owned());
+            Ok(())
+        }
+
         fn set(&mut self, uids: &BTreeSet<u32>, families: Families) -> bool {
             let mut log = self.log.borrow_mut();
+            if log.dns_fallback_on_set && log.dns_bpf {
+                log.dns_bpf = false;
+            }
             let ok = log.dns_ok;
             log.events.push(format!(
                 "dns uids={} families={families:?} ok={ok}",
@@ -363,6 +436,59 @@ mod tests {
                 "dns uids=1 families=DualStack ok=true",
                 "tcp uids=1 families=DualStack dot=Some(DualStack)",
                 "dns uids=0 families=DualStack ok=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn tcp_bpf_fallback_switches_dns_to_owner_before_installing_lookups() {
+        let (mut rules, log) = harness(true, Some(Families::DualStack));
+        {
+            let mut state = log.borrow_mut();
+            state.tcp_bpf = true;
+            state.dns_bpf = true;
+            state.tcp_fallback_on_set = true;
+        }
+        let uids = BTreeSet::from([10001]);
+        rules
+            .set(&uids, Families::DualStack, Owners::Confirmed)
+            .unwrap();
+        let state = log.borrow();
+        assert!(!state.tcp_bpf);
+        assert!(!state.dns_bpf);
+        assert_eq!(
+            state.events,
+            [
+                "tcp uids=1 families=DualStack dot=None",
+                "dns disable_bpf",
+                "dns uids=1 families=DualStack ok=true",
+            ]
+        );
+    }
+
+    #[test]
+    fn dns_bpf_fallback_switches_tcp_to_owner_and_reapplies_capture() {
+        let (mut rules, log) = harness(true, Some(Families::DualStack));
+        {
+            let mut state = log.borrow_mut();
+            state.tcp_bpf = true;
+            state.dns_bpf = true;
+            state.dns_fallback_on_set = true;
+        }
+        let uids = BTreeSet::from([10001]);
+        rules
+            .set(&uids, Families::DualStack, Owners::Confirmed)
+            .unwrap();
+        let state = log.borrow();
+        assert!(!state.tcp_bpf);
+        assert!(!state.dns_bpf);
+        assert_eq!(
+            state.events,
+            [
+                "tcp uids=1 families=DualStack dot=None",
+                "dns uids=1 families=DualStack ok=true",
+                "tcp disable_bpf",
+                "tcp uids=1 families=DualStack dot=None",
             ]
         );
     }

@@ -23,7 +23,7 @@ use std::time::Duration;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{DEVICE, DNS_PORT, PREF, SOURCE_V4, SOURCE_V6, TABLE};
-use crate::capture::MARK_BYPASS;
+use crate::capture::{MARK_BYPASS, MARK_DNS};
 
 const NLMSG_HDRLEN: usize = 16;
 const NLM_F_REQUEST: u16 = 0x1;
@@ -194,6 +194,22 @@ pub(super) fn rule(add: bool, rule: &Rule) -> Request {
         .attr(FRA_UID_RANGE, &uids)
         .attr(FRA_IP_PROTO, &[rule.proto])
         .attr(FRA_DPORT_RANGE, &ports)
+}
+
+/// Adds or deletes the fixed fwmark rule used when `xt_bpf` marks DNS in
+/// `mangle OUTPUT`: one rule per family instead of one per UID range.
+pub(super) fn fwmark_rule(add: bool, v6: bool) -> Request {
+    let (kind, flags) = if add {
+        (RTM_NEWRULE, NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL)
+    } else {
+        (RTM_DELRULE, NLM_F_ACK)
+    };
+    let mask = MARK_DNS | MARK_BYPASS;
+    Request::new(kind, flags, &rule_header(v6))
+        .attr(FRA_PRIORITY, &PREF.to_ne_bytes())
+        .attr(FRA_TABLE, &TABLE.to_ne_bytes())
+        .attr(FRA_FWMARK, &MARK_DNS.to_ne_bytes())
+        .attr(FRA_FWMASK, &mask.to_ne_bytes())
 }
 
 /// Deletes one rule of ours, whichever: the kernel takes the first with

@@ -48,6 +48,9 @@ pub const MARK_CAPTURE: u32 = 0x0400_0000;
 /// Set on our own outbound sockets so the OUTPUT rule leaves them alone,
 /// and so that they are never delivered back to us, whoever marks them.
 pub const MARK_BYPASS: u32 = 0x0800_0000;
+/// Set by the mangle OUTPUT rule on DNS lookups when `xt_bpf` is active;
+/// routes them through the DNS anchor table without touching TCP's guard.
+pub const MARK_DNS: u32 = 0x2000_0000;
 /// The bits netd owns: netId, explicit, protect, permission, billing.
 const MARK_NETD: u32 = 0x001f_ffff;
 
@@ -241,8 +244,11 @@ mod tests {
         for taken in [MARK_NETD, 0x0100_0000, 0x8000_0000] {
             assert_eq!(MARK_CAPTURE & taken, 0);
             assert_eq!(MARK_BYPASS & taken, 0);
+            assert_eq!(MARK_DNS & taken, 0);
         }
         assert_eq!(MARK_CAPTURE & MARK_BYPASS, 0);
+        assert_eq!(MARK_CAPTURE & MARK_DNS, 0);
+        assert_eq!(MARK_BYPASS & MARK_DNS, 0);
     }
 
     #[test]

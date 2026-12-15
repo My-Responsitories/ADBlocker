@@ -22,11 +22,14 @@ use super::*;
 #[derive(Default)]
 struct State {
     rules: BTreeSet<Rule>,
+    fwmark_rules: [bool; 2],
     chains: BTreeSet<String>,
+    out_chains: BTreeSet<String>,
     jumps: BTreeSet<String>,
     staged: BTreeMap<String, String>,
     commands: Vec<String>,
     blocked: Vec<&'static str>,
+    reject_bpf: BTreeSet<&'static str>,
     /// Whether somebody else deletes a chain as soon as it is listed.
     taken: bool,
 }
@@ -50,31 +53,44 @@ impl Tools for Fake {
         }
         let mut state = self.0.borrow_mut();
         if let Some(tool) = tool.strip_suffix("-restore") {
+            if input.contains("-m bpf") && state.reject_bpf.contains(tool) {
+                return Ok(2);
+            }
             assert!(input.contains(&format!(":{CHAIN} - [0:0]")));
             state.chains.insert(tool.to_owned());
+            if input.contains(&format!(":{OUT_CHAIN} - [0:0]")) {
+                state.out_chains.insert(tool.to_owned());
+            }
             state.staged.insert(tool.to_owned(), input.to_owned());
             return Ok(0);
         }
         // -w 5 -t mangle <action> <chain> ...
+        let target_chain = args[5];
         let jump = format!("{tool} {}", args[5..].join(" "));
         let referred = state.jumps.iter().any(|jump| {
-            jump.starts_with(&format!("{tool} ")) && jump.ends_with(&format!(" -j {CHAIN}"))
+            jump.starts_with(&format!("{tool} ")) && jump.ends_with(&format!(" -j {target_chain}"))
         });
+        let taken = state.taken;
+        let bucket = if target_chain == OUT_CHAIN {
+            &mut state.out_chains
+        } else {
+            &mut state.chains
+        };
         Ok(match args[4] {
             "-S" => {
-                let listed = state.chains.contains(tool);
-                if state.taken {
-                    state.chains.remove(tool);
+                let listed = bucket.contains(tool);
+                if taken {
+                    bucket.remove(tool);
                 }
                 i32::from(!listed)
             }
             "-C" => i32::from(!state.jumps.contains(&jump)),
             "-I" => i32::from(!state.jumps.insert(jump)),
             "-D" => i32::from(!state.jumps.remove(&jump)),
-            "-F" => i32::from(!state.chains.contains(tool)),
+            "-F" => i32::from(!bucket.contains(tool)),
             // Like the kernel, refuse a chain that a rule still jumps to.
             "-X" if referred => 1,
-            "-X" => i32::from(!state.chains.remove(tool)),
+            "-X" => i32::from(!bucket.remove(tool)),
             other => panic!("unexpected {other}"),
         })
     }
@@ -112,12 +128,26 @@ impl Kernel for Fake {
         Ok(())
     }
 
+    fn fwmark_rule(&mut self, add: bool, v6: bool) -> io::Result<()> {
+        let verb = if add { "add" } else { "del" };
+        let family = if v6 { 6 } else { 4 };
+        if self.log(format!("rule {family} {verb} fwmark")) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        self.0.borrow_mut().fwmark_rules[usize::from(v6)] = add;
+        Ok(())
+    }
+
     fn any_rule(&mut self, v6: bool) -> io::Result<bool> {
         let family = if v6 { 6 } else { 4 };
         if self.log(format!("rule {family} del any")) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         let mut state = self.0.borrow_mut();
+        if state.fwmark_rules[usize::from(v6)] {
+            state.fwmark_rules[usize::from(v6)] = false;
+            return Ok(true);
+        }
         let found = state.rules.iter().find(|rule| rule.v6 == v6).copied();
         Ok(found.is_some_and(|rule| state.rules.remove(&rule)))
     }
@@ -125,7 +155,7 @@ impl Kernel for Fake {
 
 fn rules(v6: bool) -> (Rules, Fake) {
     let fake = Fake::default();
-    (Rules::new(Box::new(fake.clone()), 40001, v6), fake)
+    (Rules::new(Box::new(fake.clone()), 40001, v6, None), fake)
 }
 
 fn chosen() -> BTreeSet<u32> {
@@ -393,4 +423,135 @@ fn the_tproxy_rules_go_without_touching_the_routing_rules_and_each_family_alone(
     assert!(state.commands.iter().all(|c| !c.starts_with("rule")));
     assert_eq!(state.chains, BTreeSet::from(["iptables".to_owned()]));
     assert_eq!(state.rules.len(), 24);
+}
+
+#[derive(Default)]
+struct FakeSelector {
+    configs: std::sync::Mutex<BTreeMap<u32, bool>>,
+}
+
+impl xtbpf::Selector for FakeSelector {
+    fn sync_uids(&self, _: &BTreeSet<u32>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn set_config(&self, slot: u32, enabled: bool) -> anyhow::Result<()> {
+        self.configs.lock().unwrap().insert(slot, enabled);
+        Ok(())
+    }
+}
+
+#[test]
+fn xtbpf_dns_uses_single_fwmark_rule_and_no_restore_on_uid_updates() {
+    let fake = Fake::default();
+    let selector = std::sync::Arc::new(FakeSelector::default());
+    let mut rules = Rules::new(
+        Box::new(fake.clone()),
+        40001,
+        true,
+        Some(XtBpf::from_selector(selector.clone())),
+    );
+    rules.set(&chosen(), Families::DualStack).unwrap();
+    {
+        let state = fake.0.borrow();
+        assert!(state.rules.is_empty());
+        assert_eq!(state.fwmark_rules, [true, true]);
+        assert!(state.staged["iptables"].contains(xtbpf::PIN_DNS_V4));
+        assert!(state.staged["ip6tables"].contains(xtbpf::PIN_DNS_V6));
+        assert_eq!(state.out_chains.len(), 2);
+        assert_eq!(state.chains.len(), 2);
+    }
+    assert_eq!(
+        selector.configs.lock().unwrap().get(&xtbpf::CFG_DNS_V4),
+        Some(&true)
+    );
+    assert_eq!(
+        selector.configs.lock().unwrap().get(&xtbpf::CFG_DNS_V6),
+        Some(&true)
+    );
+
+    fake.0.borrow_mut().commands.clear();
+    let changed = BTreeSet::from([10001, 10099]);
+    rules.set(&changed, Families::DualStack).unwrap();
+    assert!(
+        fake.0.borrow().commands.is_empty(),
+        "unexpected commands on UID update: {:?}",
+        fake.0.borrow().commands
+    );
+
+    rules.remove().unwrap();
+    let state = fake.0.borrow();
+    assert_eq!(state.fwmark_rules, [false, false]);
+    assert!(state.chains.is_empty() && state.out_chains.is_empty() && state.jumps.is_empty());
+    assert_eq!(
+        selector.configs.lock().unwrap().get(&xtbpf::CFG_DNS_V4),
+        Some(&false)
+    );
+    assert_eq!(
+        selector.configs.lock().unwrap().get(&xtbpf::CFG_DNS_V6),
+        Some(&false)
+    );
+}
+
+#[test]
+fn xtbpf_dns_falls_back_to_legacy_and_cleans_partial_chains_when_restore_rejects_bpf() {
+    let fake = Fake::default();
+    fake.0.borrow_mut().reject_bpf.insert("ip6tables");
+    let selector = std::sync::Arc::new(FakeSelector::default());
+    let mut rules = Rules::new(
+        Box::new(fake.clone()),
+        40001,
+        true,
+        Some(XtBpf::from_selector(selector.clone())),
+    );
+    let mode = rules.route_mode();
+    assert_eq!(mode.load(), RouteMode::Marked);
+
+    rules.set(&chosen(), Families::DualStack).unwrap();
+
+    assert!(!rules.using_bpf());
+    assert_eq!(mode.load(), RouteMode::AnchorSource);
+    assert_eq!(
+        selector.configs.lock().unwrap().get(&xtbpf::CFG_DNS_V4),
+        Some(&false)
+    );
+    let state = fake.0.borrow();
+    assert_eq!(state.fwmark_rules, [false, false]);
+    assert!(state.out_chains.is_empty());
+    assert_eq!(state.chains.len(), 2);
+    assert!(!state.rules.is_empty());
+    assert!(
+        state
+            .commands
+            .iter()
+            .any(|c| c.starts_with("iptables -w 5 -t mangle -X adb_dns_out")),
+        "partial IPv4 BPF DNS chain should be deleted before fallback: {:?}",
+        state.commands
+    );
+    for tool in ["iptables", "ip6tables"] {
+        assert!(!state.staged[tool].contains("-m bpf"));
+    }
+}
+
+#[test]
+fn xtbpf_dns_fallback_fails_cleanly_when_legacy_routing_is_unsupported() {
+    let fake = Fake::default();
+    fake.0.borrow_mut().reject_bpf.insert("iptables");
+    let selector = std::sync::Arc::new(FakeSelector::default());
+    let mut rules = Rules::new(
+        Box::new(fake.clone()),
+        40001,
+        true,
+        Some(XtBpf::from_selector(selector)),
+    );
+    rules.set_legacy_supported(false);
+    let mode = rules.route_mode();
+
+    assert!(rules.set(&chosen(), Families::DualStack).is_err());
+    assert!(!rules.using_bpf());
+    assert_eq!(mode.load(), RouteMode::AnchorSource);
+    let state = fake.0.borrow();
+    assert!(state.rules.is_empty());
+    assert_eq!(state.fwmark_rules, [false, false]);
+    assert!(state.chains.is_empty() && state.out_chains.is_empty());
 }

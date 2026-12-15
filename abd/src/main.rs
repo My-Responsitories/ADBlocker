@@ -50,6 +50,7 @@ mod system_tools;
 mod test_forks;
 mod trust;
 mod watch;
+mod xtbpf;
 
 use std::path::Path;
 
@@ -75,9 +76,7 @@ fn main() -> Result<()> {
     }
     // Network cleanup must work even if the data directory is inaccessible.
     if args == ["unhook"] {
-        // Withdraw both sets of routing rules before waiting for table locks.
-        let steps = [dns::withdraw(), rules::unhook(), dns::clear()];
-        std::process::exit(cleanup::report(steps));
+        std::process::exit(cleanup::report(unhook_steps()));
     }
     // Use only the system's locale and time zone settings for regional
     // defaults. No permission, network lookup, logging or storage of
@@ -119,7 +118,8 @@ fn dispatch_command(paths: Paths, args: &[&str]) -> Result<()> {
             if std::env::var_os("ABD_EXPECT_PID").is_some() {
                 lifecycle::await_pid(&paths)?;
             }
-            abd_engine::runtime::build()?.block_on(daemon::run(paths))
+            let bpf = init_xtbpf();
+            abd_engine::runtime::build()?.block_on(daemon::run(paths, bpf))
         }
         // Before any thread is started: see trust.rs.
         ["trust", "mount", rest @ ..] if matches!(rest.len(), 2 | 3) => {
@@ -185,6 +185,43 @@ fn module_stop(paths: &Paths) -> Result<()> {
         let _ = writeln!(std::io::stdout().lock(), "{report}");
     }
     result
+}
+
+fn init_xtbpf() -> Option<xtbpf::XtBpf> {
+    if xtbpf::has_pins()
+        && let Err(error) = unhook()
+    {
+        eprintln!("rules: could not clear stale xt_bpf pins ({error:#}); using owner rules");
+        return None;
+    }
+    if xtbpf::has_pins() {
+        return None;
+    }
+    match xtbpf::open() {
+        Ok(bpf) => {
+            eprintln!("rules: using xt_bpf UID map");
+            Some(bpf)
+        }
+        Err(error) => {
+            eprintln!("rules: xt_bpf unavailable ({error:#}); using owner rules");
+            None
+        }
+    }
+}
+
+/// Removes the rules of both captures from any state, with no daemon
+/// running. The lookup rules need no lock and go first, with the TCP
+/// routes, before anything waits for the packet filter's.
+fn unhook_steps() -> [Result<()>; 3] {
+    let steps = [dns::withdraw(), rules::unhook(), dns::clear()];
+    if steps[1].is_ok() && steps[2].is_ok() {
+        xtbpf::remove_pins();
+    }
+    steps
+}
+
+fn unhook() -> Result<()> {
+    cleanup::finish(unhook_steps())
 }
 
 fn make_private_data_dir(data: &str) -> Result<()> {

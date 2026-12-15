@@ -40,6 +40,7 @@ use tokio::task::JoinHandle;
 use self::netlink::{Netlink, Rule, Source};
 use crate::capture::MARK_BYPASS;
 use crate::rules::Families;
+use crate::xtbpf::XtBpf;
 
 /// The routing table of the anchor's routes. Android numbers its own from
 /// 1000, the kernel's are 253 to 255, and TCP capture's is 233.
@@ -51,6 +52,8 @@ pub const PREF: u32 = 99;
 pub const DEVICE: &str = "abd_dns";
 /// The mangle chain where TPROXY takes the lookups.
 const CHAIN: &str = "adb_dns_in";
+/// The mangle OUTPUT chain that marks lookups when `xt_bpf` is active.
+const OUT_CHAIN: &str = "adb_dns_out";
 const DNS_PORT: u16 = 53;
 /// The sources our routes give a lookup, by which TPROXY knows it: the
 /// loopback address, and for IPv6 a unique local one only the anchor has.
@@ -114,8 +117,8 @@ impl Dns {
     /// Sets lookup capture up, with no app's lookups brought yet. What a
     /// run before left is taken away first. A failure is said and leaves
     /// the daemon filtering without it.
-    pub fn start(ctx: &Arc<Ctx>) -> Self {
-        let running = open(ctx)
+    pub fn start(ctx: &Arc<Ctx>, bpf: Option<XtBpf>) -> Self {
+        let running = open(ctx, bpf)
             .inspect(|_| eprintln!("dns: the filtered apps' lookups are filtered"))
             .inspect_err(|error| eprintln!("dns: {error:#}; lookups are not filtered"))
             .ok();
@@ -126,6 +129,29 @@ impl Dns {
         self.running
             .as_ref()
             .is_some_and(|r| !r.serving.is_finished())
+    }
+
+    pub fn using_bpf(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.rules.using_bpf())
+    }
+
+    /// Switches DNS capture off `xt_bpf` and onto legacy anchor-source rules,
+    /// or ends lookup capture if the kernel cannot use legacy routing rules.
+    pub fn disable_bpf(&mut self) -> anyhow::Result<()> {
+        let Some(running) = &mut self.running else {
+            return Ok(());
+        };
+        if !running.rules.using_bpf() {
+            return Ok(());
+        }
+        let cleaned = running.rules.disable_bpf();
+        if !running.rules.legacy_supported() {
+            eprintln!(
+                "dns: kernel cannot fall back to legacy lookup rules; lookups are not filtered"
+            );
+            self.end();
+        }
+        cleaned
     }
 
     /// Address families for which port-53 DNS capture is live and can back
@@ -168,6 +194,13 @@ impl Dns {
         }
         let set = running.rules.set(uids, families);
         let ok = set.is_ok();
+        if !ok && !running.rules.using_bpf() && !running.rules.legacy_supported() {
+            if let Err(error) = &set {
+                eprintln!("dns: {error:#}; lookups are not filtered until a restart");
+            }
+            self.end();
+            return false;
+        }
         match running.failures.record(ok) {
             Outcome::Quiet => {}
             Outcome::Recovered => eprintln!("dns: lookups are filtered again"),
@@ -213,18 +246,26 @@ impl Dns {
     }
 }
 
-fn open(ctx: &Arc<Ctx>) -> anyhow::Result<Running> {
-    let mut rules = rules::Rules::new(Box::new(rules::System::open()?), 0, false);
+fn open(ctx: &Arc<Ctx>, bpf: Option<XtBpf>) -> anyhow::Result<Running> {
+    let has_bpf = bpf.is_some();
+    let mut rules = rules::Rules::new(Box::new(rules::System::open()?), 0, false, bpf);
+    let mode = rules.route_mode();
     let mut netlink = Netlink::open().context("opening rtnetlink")?;
     rules.withdraw()?;
     remove_device(&mut netlink)?;
-    check_kernel(&mut netlink)?;
+    if has_bpf {
+        // Probe legacy port/protocol routing while the table is empty so a
+        // later fallback knows whether anchor-source routing is safe.
+        rules.set_legacy_supported(check_kernel(&mut netlink).is_ok());
+    } else {
+        check_kernel(&mut netlink)?;
+    }
     let anchor = anchor::Anchor::open(&mut netlink)?;
     let listeners = listen::bind(anchor.v6).context("listening for lookups")?;
     rules.serve(listeners.port, listeners.v6);
     let stop = Arc::new(Notify::new());
     let host = Arc::new(listen::System::new(ctx.clone(), stop.clone()));
-    let serving = tokio::spawn(listen::serve(host, stop, listeners, anchor));
+    let serving = tokio::spawn(listen::serve(host, stop, listeners, anchor, mode));
     Ok(Running {
         rules,
         serving,
@@ -272,7 +313,7 @@ fn remove_device(netlink: &mut Netlink) -> anyhow::Result<()> {
 /// Takes our routing rules away with no daemon running, from any state:
 /// before anything that waits for the packet filter's lock.
 pub fn withdraw() -> anyhow::Result<()> {
-    rules::Rules::new(Box::new(rules::System::open()?), 0, false).withdraw()
+    rules::Rules::new(Box::new(rules::System::open()?), 0, false, None).withdraw()
 }
 
 /// Takes what else may be left of lookup capture away, with no daemon
@@ -280,7 +321,7 @@ pub fn withdraw() -> anyhow::Result<()> {
 /// tried whatever happens to the others.
 pub fn clear() -> anyhow::Result<()> {
     let chains = match rules::System::open() {
-        Ok(system) => rules::Rules::new(Box::new(system), 0, false).remove(),
+        Ok(system) => rules::Rules::new(Box::new(system), 0, false, None).remove(),
         // Without netlink our routing rules cannot be seen gone, but the
         // TPROXY rules go all the same, as after a failed withdrawal.
         Err(error) => {

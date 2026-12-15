@@ -94,4 +94,12 @@ work_tile
 await_quiet_flag no
 await_selected_uid "$work_uid" 0
 adb shell cmd statusbar collapse
-expect "the saved work filter returns once Work apps is on" "403 *ADBlocker*" "$(fetch https://www.wikipedia.org/blocked-by-check "$profile_id")"
+# In xt_bpf mode selected_uid cannot observe the unpinned uid_map sync, so
+# wait briefly for the work profile's entry to take effect after resume.
+tile_got=''
+for ((attempt = 0; attempt < 15; attempt++)); do
+    tile_got=$(fetch https://www.wikipedia.org/blocked-by-check "$profile_id")
+    [[ $tile_got == 403' '*ADBlocker* ]] && break
+    sleep 1
+done
+expect "the saved work filter returns once Work apps is on" "403 *ADBlocker*" "$tile_got"

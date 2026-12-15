@@ -23,6 +23,7 @@ use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -32,6 +33,39 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 
 use super::{DNS_PORT, SOURCE_V4, SOURCE_V6};
+use crate::capture::{MARK_BYPASS, MARK_DNS};
+
+/// How lookups are delivered to the DNS listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RouteMode {
+    /// Legacy policy routing: lookups arrive from `SOURCE_V4` / `SOURCE_V6`.
+    AnchorSource,
+    /// `xt_bpf` mangle OUTPUT marking: lookups carry `MARK_DNS` and keep the
+    /// socket's real local interface source address.
+    Marked,
+}
+
+/// Shared route mode updated in place if `xt_bpf` falls back to legacy rules.
+#[derive(Clone)]
+pub(super) struct SharedRouteMode(Arc<AtomicBool>);
+
+impl SharedRouteMode {
+    pub(super) fn new(mode: RouteMode) -> Self {
+        Self(Arc::new(AtomicBool::new(mode == RouteMode::Marked)))
+    }
+
+    pub(super) fn load(&self) -> RouteMode {
+        if self.0.load(Ordering::Acquire) {
+            RouteMode::Marked
+        } else {
+            RouteMode::AnchorSource
+        }
+    }
+
+    pub(super) fn set(&self, mode: RouteMode) {
+        self.0.store(mode == RouteMode::Marked, Ordering::Release);
+    }
+}
 
 /// The longest query taken. A query asks one question; one this long is
 /// not a lookup an app makes.
@@ -174,11 +208,18 @@ impl Drop for Slot {
 /// Whether a lookup from `client` to `server` came by our route: from the
 /// source the route gives, to port 53 of somewhere that is not this
 /// device. Anything can send to the listener; only this is served.
+#[cfg(test)]
 pub(super) fn by_our_route(client: SocketAddr, server: SocketAddr) -> bool {
-    let source = match client.ip() {
-        IpAddr::V4(ip) => ip == SOURCE_V4,
-        IpAddr::V6(ip) => ip == SOURCE_V6,
-    };
+    by_our_route_mode(RouteMode::AnchorSource, client, server, None)
+}
+
+/// Route-mode-aware check for incoming DNS lookups.
+pub(super) fn by_our_route_mode(
+    mode: RouteMode,
+    client: SocketAddr,
+    server: SocketAddr,
+    tcp_mark: Option<u32>,
+) -> bool {
     let elsewhere = match server.ip() {
         IpAddr::V4(ip) => {
             !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast())
@@ -187,7 +228,19 @@ pub(super) fn by_our_route(client: SocketAddr, server: SocketAddr) -> bool {
             !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip == SOURCE_V6)
         }
     };
-    source && elsewhere && server.port() == DNS_PORT
+    if !elsewhere || server.port() != DNS_PORT {
+        return false;
+    }
+    match mode {
+        RouteMode::AnchorSource => match client.ip() {
+            IpAddr::V4(ip) => ip == SOURCE_V4,
+            IpAddr::V6(ip) => ip == SOURCE_V6,
+        },
+        RouteMode::Marked => match tcp_mark {
+            Some(mark) => mark & (MARK_DNS | MARK_BYPASS) == MARK_DNS,
+            None => true,
+        },
+    }
 }
 
 /// The app a lookup is for, if it can be sent on as the app's: a real
@@ -290,11 +343,17 @@ pub(super) async fn exchange(socket: &UdpSocket, query: &[u8]) -> io::Result<Vec
 
 /// A connection over TCP, its queries answered in turn until it ends,
 /// stays idle, or has lasted long enough.
-pub(super) async fn stream(host: Arc<dyn Host>, streams: Arc<Slots>, app: TcpStream, mark: u32) {
+pub(super) async fn stream(
+    host: Arc<dyn Host>,
+    streams: Arc<Slots>,
+    app: TcpStream,
+    mark: u32,
+    mode: RouteMode,
+) {
     let (Ok(server), Ok(client)) = (app.local_addr(), app.peer_addr()) else {
         return;
     };
-    if !by_our_route(client, server) {
+    if !by_our_route_mode(mode, client, server, Some(mark)) {
         return;
     }
     let uid = host.tcp_owner(client, server);

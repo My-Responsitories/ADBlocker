@@ -36,9 +36,10 @@ use anyhow::Context as _;
 
 use crate::capture::{MARK_BYPASS, MARK_CAPTURE};
 use crate::system_tools;
+use crate::xtbpf::{self, XtBpf};
 
 use routing::{arm, disarm_all, remove_route};
-pub(crate) use xtables::{Jump, install_chains, remove_chains};
+pub(crate) use xtables::{Jump, RestoreRejected, install_chains, remove_chains};
 
 /// The routing table that delivers to `lo`. Android numbers its own from
 /// 1000, one for each interface, and the kernel's are 253 to 255.
@@ -105,6 +106,20 @@ impl Family {
         match self {
             Family::V4 => "127.0.0.1",
             Family::V6 => "::1",
+        }
+    }
+
+    fn dot_pin(self) -> &'static str {
+        match self {
+            Family::V4 => xtbpf::PIN_DOT_V4,
+            Family::V6 => xtbpf::PIN_DOT_V6,
+        }
+    }
+
+    fn dot_cfg_slot(self) -> u32 {
+        match self {
+            Family::V4 => xtbpf::CFG_DOT_V4,
+            Family::V6 => xtbpf::CFG_DOT_V6,
         }
     }
 
@@ -245,7 +260,13 @@ pub(crate) fn uid_ranges(uids: &BTreeSet<u32>) -> Vec<(u32, u32)> {
 }
 
 /// Named chains are replaced by restore; the remaining table is retained.
-fn chains(family: Family, port: u16, ranges: &[(u32, u32)], block_dot_853: bool) -> String {
+fn chains(
+    family: Family,
+    port: u16,
+    ranges: &[(u32, u32)],
+    block_dot_853: bool,
+    use_bpf: bool,
+) -> String {
     use std::fmt::Write as _;
 
     let (capture, bypass) = (mark(MARK_CAPTURE), mark(MARK_BYPASS));
@@ -260,17 +281,24 @@ fn chains(family: Family, port: u16, ranges: &[(u32, u32)], block_dot_853: bool)
     for net in family.local() {
         writeln!(text, "-A {OUT} -d {net} -j RETURN").unwrap();
     }
-    // Goto stops the search after the first match, then returns from OUT
-    // so the remaining OUTPUT rules still run.
-    for &(start, end) in ranges {
+    if use_bpf {
         writeln!(
             text,
-            "-A {OUT} -m owner --uid-owner {start}-{end} -g {MARK}"
+            "-A {OUT} -m bpf --object-pinned {} -g {MARK}",
+            xtbpf::PIN_UID
         )
         .unwrap();
+    } else {
+        // Goto stops the search after the first match, then returns from OUT
+        // so the remaining OUTPUT rules still run.
+        for &(start, end) in ranges {
+            writeln!(
+                text,
+                "-A {OUT} -m owner --uid-owner {start}-{end} -g {MARK}"
+            )
+            .unwrap();
+        }
     }
-    // Rules create the shared named counter closed. They read it once per
-    // matching packet without consuming its value.
     let gate = format!("-m quota2 --name {GATE_NAME} --quota 0 --packets --no-change");
     let ours = format!("{MARK_CAPTURE:#x}/{:#x}", MARK_CAPTURE | MARK_BYPASS);
     write!(
@@ -283,7 +311,22 @@ fn chains(family: Family, port: u16, ranges: &[(u32, u32)], block_dot_853: bool)
         lo = family.loopback(),
     )
     .unwrap();
+    append_filter_table(&mut text, family, ranges, block_dot_853, use_bpf, &gate);
+    text
+}
+
+fn append_filter_table(
+    text: &mut String,
+    family: Family,
+    ranges: &[(u32, u32)],
+    block_dot_853: bool,
+    use_bpf: bool,
+    gate: &str,
+) {
+    use std::fmt::Write as _;
+
     writeln!(text, "*filter\n:{QUIC} - [0:0]\n:{DOT} - [0:0]").unwrap();
+    let bypass = mark(MARK_BYPASS);
     writeln!(text, "-A {QUIC} -m mark --mark {bypass} -j RETURN").unwrap();
     for net in family.local() {
         writeln!(text, "-A {QUIC} -d {net} -j RETURN").unwrap();
@@ -292,18 +335,35 @@ fn chains(family: Family, port: u16, ranges: &[(u32, u32)], block_dot_853: bool)
         Family::V4 => "icmp-port-unreachable",
         Family::V6 => "icmp6-port-unreachable",
     };
-    for &(start, end) in ranges {
+    if use_bpf {
         writeln!(
             text,
-            "-A {QUIC} -m owner --uid-owner {start}-{end} {gate} -j REJECT --reject-with {unreachable}"
+            "-A {QUIC} -m bpf --object-pinned {} {gate} -j REJECT --reject-with {unreachable}",
+            xtbpf::PIN_UID
         )
         .unwrap();
+    } else {
+        for &(start, end) in ranges {
+            writeln!(
+                text,
+                "-A {QUIC} -m owner --uid-owner {start}-{end} {gate} -j REJECT --reject-with {unreachable}"
+            )
+            .unwrap();
+        }
     }
     writeln!(text, "-A {DOT} -m mark --mark {bypass} -j RETURN").unwrap();
     for net in family.local() {
         writeln!(text, "-A {DOT} -d {net} -j RETURN").unwrap();
     }
-    if block_dot_853 {
+    if use_bpf {
+        // The pinned program gates itself on cfg_map so toggling DoT needs no restore.
+        writeln!(
+            text,
+            "-A {DOT} -p tcp -m bpf --object-pinned {} {gate} -j REJECT --reject-with tcp-reset",
+            family.dot_pin()
+        )
+        .unwrap();
+    } else if block_dot_853 {
         // xt_REJECT's tcp-reset check requires -p tcp on the rule itself.
         for &(start, end) in ranges {
             writeln!(
@@ -314,7 +374,6 @@ fn chains(family: Family, port: u16, ranges: &[(u32, u32)], block_dot_853: bool)
         }
     }
     text.push_str("COMMIT\n");
-    text
 }
 
 const JUMPS: [Jump; 5] = [
@@ -365,7 +424,7 @@ const JUMPS: [Jump; 5] = [
 ];
 
 pub fn unhook() -> anyhow::Result<()> {
-    Rules::with(Box::new(System), 0).remove()
+    Rules::with(Box::new(System), 0, None).remove()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,6 +519,7 @@ impl<'a> Plan<'a> {
 /// The last confirmed active set and the chains staged in the kernel.
 pub struct Rules {
     tools: Box<dyn Tools>,
+    bpf: Option<XtBpf>,
     active: Option<Active>,
     state: [State; 2],
     port: u16,
@@ -467,7 +527,7 @@ pub struct Rules {
 }
 
 impl Rules {
-    pub fn start(port: u16) -> anyhow::Result<Self> {
+    pub fn start(port: u16, bpf: Option<XtBpf>) -> anyhow::Result<Self> {
         anyhow::ensure!(
             [
                 "timeout",
@@ -481,12 +541,13 @@ impl Rules {
             .all(|name| system_tools::available(name)),
             "this device has no packet filter tools"
         );
-        Ok(Self::with(Box::new(System), port))
+        Ok(Self::with(Box::new(System), port, bpf))
     }
 
-    fn with(tools: Box<dyn Tools>, port: u16) -> Self {
+    fn with(tools: Box<dyn Tools>, port: u16, bpf: Option<XtBpf>) -> Self {
         Self {
             tools,
+            bpf,
             active: None,
             state: [State::Unknown; 2],
             port,
@@ -498,6 +559,21 @@ impl Rules {
     /// Private DNS / DoT) for active app UIDs under the fail-open quota gate.
     pub fn set_block_dot_853(&mut self, families: Option<Families>) {
         self.block_dot_853 = families;
+    }
+
+    pub fn using_bpf(&self) -> bool {
+        self.bpf.is_some()
+    }
+
+    /// Removes any installed `xt_bpf` chains and switches permanently to
+    /// `xt_owner` matching.
+    pub fn disable_bpf(&mut self) -> anyhow::Result<()> {
+        if self.bpf.is_none() {
+            return Ok(());
+        }
+        let cleaned = self.remove();
+        self.bpf = None;
+        cleaned
     }
 
     /// Filter the apps of `uids` in the chosen address families.
@@ -519,18 +595,43 @@ impl Rules {
             disarm_all(self.tools.as_mut())?;
         }
         if let Err(error) = self.apply(&plan) {
-            return match disarm_all(self.tools.as_mut()) {
-                Ok(()) => Err(error),
-                Err(cleanup) => {
-                    Err(error.context(format!("also failed to disarm capture: {cleanup:#}")))
-                }
-            };
+            if self.bpf.is_some() && error.downcast_ref::<RestoreRejected>().is_some() {
+                self.fallback_to_owner(&plan, error)?;
+            } else {
+                return match disarm_all(self.tools.as_mut()) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => {
+                        Err(error.context(format!("also failed to disarm capture: {cleanup:#}")))
+                    }
+                };
+            }
         }
         self.active = Some(Active {
             uids: uids.clone(),
             families,
             block_dot_853,
         });
+        Ok(())
+    }
+
+    fn fallback_to_owner(&mut self, plan: &Plan<'_>, error: anyhow::Error) -> anyhow::Result<()> {
+        eprintln!("rules: {error:#}; falling back to xt_owner");
+        let cleaned = self.disable_bpf();
+        if let Err(cleanup) = cleaned {
+            return Err(error.context(format!("also failed to clean up xt_bpf rules: {cleanup:#}")));
+        }
+        let fallback = Plan {
+            capture: Capture::Rearm,
+            ..*plan
+        };
+        if let Err(fallback_err) = self.apply(&fallback) {
+            return match disarm_all(self.tools.as_mut()) {
+                Ok(()) => Err(fallback_err),
+                Err(cleanup) => {
+                    Err(fallback_err.context(format!("also failed to disarm capture: {cleanup:#}")))
+                }
+            };
+        }
         Ok(())
     }
 
@@ -555,7 +656,17 @@ impl Rules {
                 );
             }
         }
-        let ranges = uid_ranges(plan.uids);
+        if let Some(bpf) = &self.bpf {
+            for family in Family::BOTH {
+                bpf.set_config(family.dot_cfg_slot(), plan.reject_dot(family))?;
+            }
+            bpf.sync_uids(plan.uids)?;
+        }
+        let ranges = if self.bpf.is_some() {
+            Vec::new()
+        } else {
+            uid_ranges(plan.uids)
+        };
         for family in Family::BOTH {
             self.stage_family(family, plan, &ranges)?;
         }
@@ -584,10 +695,21 @@ impl Rules {
         let state = &mut self.state[family as usize];
         let before = std::mem::replace(state, State::Unknown);
         if plan.wants(family) {
+            if self.bpf.is_some() && before == State::Linked {
+                // Static xt_bpf chains stay intact across UID and DoT updates.
+                *state = State::Linked;
+                return Ok(());
+            }
             install_chains(
                 self.tools.as_mut(),
                 family,
-                &chains(family, self.port, ranges, plan.reject_dot(family)),
+                &chains(
+                    family,
+                    self.port,
+                    ranges,
+                    plan.reject_dot(family),
+                    self.bpf.is_some(),
+                ),
                 &JUMPS,
                 before == State::Linked,
             )?;
@@ -604,6 +726,11 @@ impl Rules {
 
     pub fn remove(&mut self) -> anyhow::Result<()> {
         self.active = None;
+        if let Some(bpf) = &self.bpf {
+            let _ = bpf.set_config(xtbpf::CFG_DOT_V4, false);
+            let _ = bpf.set_config(xtbpf::CFG_DOT_V6, false);
+            let _ = bpf.sync_uids(&BTreeSet::new());
+        }
         let disarmed = disarm_all(self.tools.as_mut());
         for family in Family::BOTH {
             remove_route(self.tools.as_mut(), family);
@@ -649,6 +776,7 @@ mod tests {
         staged: BTreeMap<String, String>,
         commands: Vec<String>,
         blocked: Vec<&'static str>,
+        reject_bpf: BTreeSet<&'static str>,
         jumps: BTreeSet<String>,
         chains: BTreeSet<(String, String, String)>,
         /// Chains somebody else deletes as soon as they are listed.
@@ -780,6 +908,11 @@ mod tests {
                 let chain = name.split_ascii_whitespace().next().unwrap();
                 pending_chains.push((tool.to_owned(), table.to_owned(), chain.to_owned()));
             } else if line.starts_with("-A ")
+                && line.contains("-m bpf")
+                && kernel.reject_bpf.contains(tool)
+            {
+                invalid = true;
+            } else if line.starts_with("-A ")
                 && line.contains("--reject-with tcp-reset")
                 && !has_positive_tcp_proto(line)
             {
@@ -802,7 +935,7 @@ mod tests {
 
     fn rules() -> (Rules, Fake) {
         let fake = Fake::default();
-        (Rules::with(Box::new(fake.clone()), 40000), fake)
+        (Rules::with(Box::new(fake.clone()), 40000, None), fake)
     }
 
     fn chosen() -> BTreeSet<u32> {
@@ -867,7 +1000,7 @@ mod tests {
                 (u32::MAX, u32::MAX)
             ]
         );
-        let text = chains(Family::V6, 40000, &uid_ranges(&uids), false);
+        let text = chains(Family::V6, 40000, &uid_ranges(&uids), false, false);
         assert_eq!(text.matches(&format!("-g {MARK}")).count(), 4);
         assert!(text.contains(&format!("--uid-owner 10001-10002 -g {MARK}")));
         assert!(text.contains("-j TPROXY --on-ip ::1 --on-port 40000"));
@@ -879,7 +1012,7 @@ mod tests {
         let mark = JUMPS.iter().find(|jump| jump.chain == OUT).unwrap();
         assert_eq!(mark.from, "OUTPUT");
         assert!(mark.packets.starts_with(&["!", "-o", "lo", "-p", "tcp"]));
-        let text = chains(Family::V4, 40000, &uid_ranges(&chosen()), false);
+        let text = chains(Family::V4, 40000, &uid_ranges(&chosen()), false, false);
         let gate = format!("-m quota2 --name {GATE_NAME} --quota 0 --packets --no-change");
         let marking = text.lines().find(|line| line.contains("-j MARK")).unwrap();
         assert!(marking.contains(&gate));
@@ -1064,7 +1197,7 @@ mod tests {
         assert_eq!(guard.packets, ["!", "-o", "lo", "-p", "tcp"]);
         let ours = format!("{MARK_CAPTURE:#x}/{:#x}", MARK_CAPTURE | MARK_BYPASS);
         for family in Family::BOTH {
-            let text = chains(family, 40000, &uid_ranges(&chosen()), false);
+            let text = chains(family, 40000, &uid_ranges(&chosen()), false, false);
             assert!(text.contains(&format!("-A {GUARD} -m mark --mark {ours} -j DROP")));
         }
     }
@@ -1332,5 +1465,152 @@ mod tests {
         assert_eq!(kernel.gates, [true, false]);
         assert_eq!(kernel.routes, [true, false]);
         assert!(kernel.chains.iter().all(|(tool, _, _)| tool == "iptables"));
+    }
+
+    #[derive(Default)]
+    struct FakeSelector {
+        uids: std::sync::Mutex<BTreeSet<u32>>,
+        configs: std::sync::Mutex<BTreeMap<u32, bool>>,
+    }
+
+    impl xtbpf::Selector for FakeSelector {
+        fn sync_uids(&self, uids: &BTreeSet<u32>) -> anyhow::Result<()> {
+            *self.uids.lock().unwrap() = uids.clone();
+            Ok(())
+        }
+
+        fn set_config(&self, slot: u32, enabled: bool) -> anyhow::Result<()> {
+            self.configs.lock().unwrap().insert(slot, enabled);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn xtbpf_updates_uids_and_dot_without_re_running_iptables_restore() {
+        let fake = Fake::default();
+        let selector = std::sync::Arc::new(FakeSelector::default());
+        let mut rules = Rules::with(
+            Box::new(fake.clone()),
+            40000,
+            Some(XtBpf::from_selector(selector.clone())),
+        );
+        rules
+            .set(&chosen(), Families::DualStack, Owners::Confirmed)
+            .unwrap();
+        {
+            let kernel = fake.0.borrow();
+            let v4 = &kernel.staged["iptables"];
+            assert!(v4.contains(&format!("-m bpf --object-pinned {}", xtbpf::PIN_UID)));
+            assert!(v4.contains(&format!("-m bpf --object-pinned {}", xtbpf::PIN_DOT_V4)));
+            assert!(!v4.contains("--uid-owner"));
+        }
+        assert_eq!(*selector.uids.lock().unwrap(), chosen());
+        assert_eq!(
+            selector.configs.lock().unwrap().get(&xtbpf::CFG_DOT_V4),
+            Some(&false)
+        );
+
+        fake.0.borrow_mut().commands.clear();
+        let next = BTreeSet::from([10001, 10099]);
+        rules.set_block_dot_853(Some(Families::Ipv4));
+        rules
+            .set(&next, Families::DualStack, Owners::Confirmed)
+            .unwrap();
+        assert_eq!(*selector.uids.lock().unwrap(), next);
+        assert_eq!(
+            selector.configs.lock().unwrap().get(&xtbpf::CFG_DOT_V4),
+            Some(&true)
+        );
+        assert_eq!(
+            selector.configs.lock().unwrap().get(&xtbpf::CFG_DOT_V6),
+            Some(&false)
+        );
+        let commands = fake.0.borrow().commands.clone();
+        assert!(
+            !commands.iter().any(|c| c.contains("restore")),
+            "unexpected restore commands: {commands:?}"
+        );
+
+        rules.remove().unwrap();
+        assert!(selector.uids.lock().unwrap().is_empty());
+        assert_eq!(
+            selector.configs.lock().unwrap().get(&xtbpf::CFG_DOT_V4),
+            Some(&false)
+        );
+    }
+
+    #[test]
+    fn xtbpf_falls_back_to_owner_and_cleans_partial_rules_when_restore_rejects_bpf() {
+        let fake = Fake::default();
+        // Let IPv4 install BPF chains, then reject BPF on IPv6 to verify partial cleanup.
+        fake.0.borrow_mut().reject_bpf.insert("ip6tables");
+        let selector = std::sync::Arc::new(FakeSelector::default());
+        let mut rules = Rules::with(
+            Box::new(fake.clone()),
+            40000,
+            Some(XtBpf::from_selector(selector.clone())),
+        );
+        rules.set_block_dot_853(Some(Families::DualStack));
+        rules
+            .set(&chosen(), Families::DualStack, Owners::Confirmed)
+            .unwrap();
+
+        assert!(!rules.using_bpf());
+        assert!(selector.uids.lock().unwrap().is_empty());
+        assert_eq!(
+            selector.configs.lock().unwrap().get(&xtbpf::CFG_DOT_V4),
+            Some(&false)
+        );
+        {
+            let kernel = fake.0.borrow();
+            assert_eq!(kernel.gates, [true, true]);
+            assert!(kernel.capture_gate);
+            assert!(
+                kernel
+                    .commands
+                    .iter()
+                    .any(|c| c.starts_with("iptables -w 5 -t mangle -X adb_uid_out")),
+                "partial IPv4 BPF chain should be removed before fallback: {:?}",
+                kernel.commands
+            );
+            for tool in ["iptables", "ip6tables"] {
+                let staged = &kernel.staged[tool];
+                assert!(!staged.contains("-m bpf"), "{tool} still had -m bpf");
+                assert!(
+                    staged.contains("--uid-owner 10001-10001"),
+                    "{tool} missing xt_owner rule"
+                );
+            }
+        }
+
+        // Subsequent updates stay on xt_owner and never retry BPF.
+        fake.0.borrow_mut().commands.clear();
+        rules
+            .set(
+                &BTreeSet::from([10002]),
+                Families::DualStack,
+                Owners::Confirmed,
+            )
+            .unwrap();
+        assert!(!rules.using_bpf());
+        assert!(fake.0.borrow().staged["iptables"].contains("--uid-owner 10002-10002"));
+    }
+
+    #[test]
+    fn xtbpf_does_not_fall_back_on_transient_lock_timeout() {
+        let fake = Fake::default();
+        fake.0.borrow_mut().blocked.push("iptables-restore");
+        let selector = std::sync::Arc::new(FakeSelector::default());
+        let mut rules = Rules::with(
+            Box::new(fake.clone()),
+            40000,
+            Some(XtBpf::from_selector(selector)),
+        );
+        assert!(
+            rules
+                .set(&chosen(), Families::DualStack, Owners::Confirmed)
+                .is_err()
+        );
+        assert!(rules.using_bpf());
     }
 }

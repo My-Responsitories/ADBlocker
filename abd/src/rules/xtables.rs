@@ -49,6 +49,23 @@ fn single(tools: &mut dyn Tools, tool: &str, action: &[&str]) -> anyhow::Result<
     }
 }
 
+/// `iptables-restore` / `ip6tables-restore` rejected the rule set (exit status
+/// other than 0 or xtables lock busy 4), for example when the kernel or
+/// iptables binary does not support `-m bpf`.
+#[derive(Debug)]
+pub(crate) struct RestoreRejected {
+    restore: &'static str,
+    code: i32,
+}
+
+impl std::fmt::Display for RestoreRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} failed ({})", self.restore, self.code)
+    }
+}
+
+impl std::error::Error for RestoreRejected {}
+
 /// Writes the chains of `text` in one restore, then links each of
 /// `jumps` that is not there yet, in order.
 pub(crate) fn install_chains(
@@ -61,7 +78,16 @@ pub(crate) fn install_chains(
     let tool = family.tool();
     let restore = family.restore();
     let code = tools.run(restore, &["--noflush", "-w", LOCK_WAIT], text)?;
-    anyhow::ensure!(code == 0, "{restore} failed ({code})");
+    if code == 4 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("{restore} resource unavailable (4)"),
+        )
+        .into());
+    }
+    if code != 0 {
+        return Err(RestoreRejected { restore, code }.into());
+    }
     if !linked {
         for jump in jumps {
             match jump.run(tools, tool, "-C")? {

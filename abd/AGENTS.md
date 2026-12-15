@@ -101,14 +101,22 @@ and `dns/rules.rs` its lookups.
 
 - The chains of a family are written in one `iptables-restore`; the jumps
   go in after and come out before, the marking one last in and first out.
-- Match the selected socket UIDs with standard owner rules. Only adjacent
-  selected UIDs can share a range. Enable the named quota only after both
-  families' rules and capture routes are ready.
+- When `/sys/fs/bpf/netd_shared` and `bpfloader` domain transition are
+  available, `xtbpf.rs` loads private BPF maps and pins immutable
+  `SOCKET_FILTER` programs there before the async runtime starts so TCP,
+  QUIC, DoT and DNS chains stay static (`-m bpf --object-pinned`), DNS uses
+  one `fwmark` rule per family (`MARK_DNS`), and UID/toggle updates write
+  only the BPF maps. Otherwise capture falls back to standard owner rules
+  (combining adjacent UIDs into a range) and per-UID DNS policy rules.
+  Enable the named quota only after both families' rules and capture routes
+  are ready.
 - With no eligible, unpaused app in scope there are no rules. In All apps,
   resolve eligible personal UIDs before adding them to TCP and QUIC rules.
 - `rules::unhook` must remove everything from any state, with no daemon
   running: `module/supervise.sh` depends on it after a crash. Disable the
-  quota and withdraw both routing rules before waiting on xtables.
+  quota and withdraw both routing rules before waiting on xtables, and
+  remove pinned `xt_bpf` files only after all chains referencing them are
+  gone.
 - The listening port is the kernel's choice at each start and is passed to
   `Rules::start`. There is no fixed port to squat.
 - Its tests run the real logic against a model of the tools (`Fake`). A

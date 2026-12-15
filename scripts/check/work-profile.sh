@@ -147,7 +147,15 @@ adb shell am stop-user -w -f "$profile_id" >/dev/null
 await_selected_uid "$work_uid" 1
 adb shell am start-user -w "$profile_id" >/dev/null
 await_selected_uid "$work_uid" 0
-expect "work filtering resumes after the profile restarts" "403 *ADBlocker*" "$(fetch https://www.wikipedia.org/blocked-by-check "$profile_id")"
+# In xt_bpf mode selected_uid cannot observe the unpinned uid_map sync, so
+# wait briefly for the resumed profile's entry to take effect.
+work_got=''
+for ((attempt = 0; attempt < 15; attempt++)); do
+    work_got=$(fetch https://www.wikipedia.org/blocked-by-check "$profile_id")
+    [[ $work_got == 403' '*ADBlocker* ]] && break
+    sleep 1
+done
+expect "work filtering resumes after the profile restarts" "403 *ADBlocker*" "$work_got"
 
 if [[ ${ABD_CHECK_WORK_TILE:-0} == 1 ]]; then
     source scripts/check/work-tile.sh

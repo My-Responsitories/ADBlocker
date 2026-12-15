@@ -391,3 +391,36 @@ async fn an_idle_connection_is_let_go() {
     let ended = converse(&*host, &origin(), ours).await;
     assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
+
+#[test]
+fn marked_route_accepts_real_interface_sources_and_checks_tcp_dns_mark() {
+    let client: SocketAddr = "172.18.11.218:54321".parse().unwrap();
+    let server: SocketAddr = "198.18.53.53:53".parse().unwrap();
+    let loopback_server: SocketAddr = "127.0.0.1:53".parse().unwrap();
+    assert!(!by_our_route(client, server));
+    assert!(by_our_route_mode(RouteMode::Marked, client, server, None));
+    assert!(!by_our_route_mode(
+        RouteMode::Marked,
+        client,
+        loopback_server,
+        None
+    ));
+    assert!(by_our_route_mode(
+        RouteMode::Marked,
+        client,
+        server,
+        Some(MARK_DNS | 0x7e)
+    ));
+    assert!(!by_our_route_mode(
+        RouteMode::Marked,
+        client,
+        server,
+        Some(0x7e)
+    ));
+    assert!(!by_our_route_mode(
+        RouteMode::Marked,
+        client,
+        server,
+        Some(MARK_DNS | MARK_BYPASS)
+    ));
+}

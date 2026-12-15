@@ -36,9 +36,10 @@ use self::reconcile::Reconciler;
 use self::setup::{Setup, Signals};
 use crate::mounts::Mounts;
 use crate::paths::Paths;
-use crate::watch;
+use crate::{watch, xtbpf};
 
-pub async fn run(paths: Paths) -> Result<()> {
+pub async fn run(paths: Paths, bpf: Option<xtbpf::XtBpf>) -> Result<()> {
+    let has_bpf = bpf.is_some();
     let Setup {
         ctx,
         mounts,
@@ -47,7 +48,15 @@ pub async fn run(paths: Paths) -> Result<()> {
         starts_watcher,
         event,
         signals,
-    } = setup::open(&paths)?;
+    } = match setup::open(&paths, bpf) {
+        Ok(setup) => setup,
+        Err(error) => {
+            if has_bpf {
+                xtbpf::remove_pins();
+            }
+            return Err(error);
+        }
+    };
     let mut reconcile = Reconciler::new(&ctx, &paths, rules, mounts.clone());
     reconcile.reapply(true);
     if let Err(e) = &reconcile.packages {
@@ -176,6 +185,8 @@ impl Daemon<'_> {
         let removed = reconcile.remove_capture();
         if let Err(error) = &removed {
             eprintln!("rules: {error:#}");
+        } else {
+            xtbpf::remove_pins();
         }
         let listener = if listener_finished {
             Ok(())

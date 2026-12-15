@@ -39,7 +39,7 @@ use tokio::task::JoinSet;
 
 use super::anchor::Anchor;
 use super::netlink::Netlink;
-use super::serve::{self, Host, MAX_DATAGRAM, MAX_QUERY, Slots, Unsent};
+use super::serve::{self, Host, MAX_DATAGRAM, MAX_QUERY, SharedRouteMode, Slots, Unsent};
 use super::sys;
 use crate::{capture, sockdiag};
 
@@ -140,15 +140,21 @@ pub(super) async fn serve(
     stop: Arc<Notify>,
     listeners: Listeners,
     anchor: Anchor,
+    mode: SharedRouteMode,
 ) {
     let _anchor = anchor;
     let (pending, streams) = (Slots::pending(), Slots::streams());
     let mut tasks = JoinSet::new();
     for socket in listeners.udp {
-        tasks.spawn(receive(host.clone(), pending.clone(), socket));
+        tasks.spawn(receive(host.clone(), pending.clone(), socket, mode.clone()));
     }
     for listener in listeners.tcp {
-        tasks.spawn(accept(host.clone(), streams.clone(), listener));
+        tasks.spawn(accept(
+            host.clone(),
+            streams.clone(),
+            listener,
+            mode.clone(),
+        ));
     }
     let ended = tokio::select! {
         ended = tasks.join_next() => ended,
@@ -172,7 +178,12 @@ fn fatal(error: &io::Error) -> bool {
     )
 }
 
-async fn receive(host: Arc<dyn Host>, pending: Arc<Slots>, socket: UdpSocket) -> io::Result<()> {
+async fn receive(
+    host: Arc<dyn Host>,
+    pending: Arc<Slots>,
+    socket: UdpSocket,
+    mode: SharedRouteMode,
+) -> io::Result<()> {
     let mut buffer = vec![0; MAX_DATAGRAM];
     loop {
         socket.readable().await?;
@@ -182,7 +193,10 @@ async fn receive(host: Arc<dyn Host>, pending: Arc<Slots>, socket: UdpSocket) ->
         match received {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Ok(got) => {
-                let Some(server) = got.to.filter(|&to| serve::by_our_route(got.from, to)) else {
+                let Some(server) = got
+                    .to
+                    .filter(|&to| serve::by_our_route_mode(mode.load(), got.from, to, None))
+                else {
                     continue;
                 };
                 // Too long to be a lookup, or too many waiting: this one
@@ -207,7 +221,12 @@ async fn receive(host: Arc<dyn Host>, pending: Arc<Slots>, socket: UdpSocket) ->
     }
 }
 
-async fn accept(host: Arc<dyn Host>, streams: Arc<Slots>, listener: TcpListener) -> io::Result<()> {
+async fn accept(
+    host: Arc<dyn Host>,
+    streams: Arc<Slots>,
+    listener: TcpListener,
+    mode: SharedRouteMode,
+) -> io::Result<()> {
     loop {
         match listener.accept().await {
             Ok((stream, _)) => {
@@ -216,10 +235,11 @@ async fn accept(host: Arc<dyn Host>, streams: Arc<Slots>, listener: TcpListener)
                     continue;
                 };
                 let mark = capture::mark_of(&stream);
+                let current_mode = mode.load();
                 let (host, streams) = (host.clone(), streams.clone());
                 tokio::spawn(async move {
                     let _slot = slot;
-                    serve::stream(host, streams, stream, mark).await;
+                    serve::stream(host, streams, stream, mark, current_mode).await;
                 });
             }
             Err(error) if fatal(&error) => return Err(error),
@@ -308,6 +328,9 @@ fn as_server(server: SocketAddr, transparent: bool) -> io::Result<Socket> {
             }
         }
         _ => {}
+    }
+    if transparent {
+        s.set_mark(capture::MARK_BYPASS)?;
     }
     // This socket only sends. Bound the kernel queue for any stray input.
     s.set_recv_buffer_size(1)?;

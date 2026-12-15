@@ -55,12 +55,21 @@ rule_name() {
     [[ $name =~ ^[a-z][a-z0-9_]*$ ]] || die "could not read $1 from abd/src/rules.rs"
     printf '%s\n' "$name"
 }
+pin_path() {
+    local path
+    path=$(sed -n "s/^pub const $1: &str = \"\([^\"]*\)\";$/\1/p" abd/src/xtbpf.rs)
+    [[ $path == /sys/fs/bpf/* ]] || die "could not read $1 from abd/src/xtbpf.rs"
+    printf '%s\n' "$path"
+}
 selector_chain=$(rule_name OUT)
 mark_chain=$(rule_name MARK)
 capture_quota=$(rule_name GATE_NAME)
 quic_chain=$(rule_name QUIC)
 dot_chain=$(rule_name DOT)
 proxy_chain=$(rule_name PRE)
+pin_uid=$(pin_path PIN_UID)
+pin_dot_v4=$(pin_path PIN_DOT_V4)
+pin_dot_v6=$(pin_path PIN_DOT_V6)
 
 # With more than one device attached, adb would refuse every command, or the
 # script would act on a device it was not meant for: ANDROID_SERIAL,
@@ -401,7 +410,8 @@ done
 pinned_before="$(count pinned "$counts_before")"
 expect "no host was taken for pinned" "${pinned_before:-0}" "$(count pinned "$stats")"
 
-# Read the actual kernel selector, which may combine consecutive chosen UIDs.
+# Read the actual kernel selector, which may use xt_bpf or combine consecutive
+# chosen UIDs with xt_owner.
 selected_uid() {
     local target=$1 family=$2 tool=iptables rules
     if [[ $family == 6 ]]; then tool=ip6tables; fi
@@ -409,6 +419,31 @@ selected_uid() {
         if [[ $rules == *'No chain/target/match by that name'* ]]; then return 1; fi
         return 2
     }
+    if [[ $rules == *"-m bpf --object-pinned $pin_uid "* && $rules == *"-g $mark_chain"* ]]; then
+        ((target >= 10000)) || return 1
+        local user_id=$((target / 100000)) serial='' user_state pkgs pkg group
+        if ((user_id > 0)); then
+            user_state=$(adb shell am get-started-user-state "$user_id" 2>/dev/null | tr -d '\r')
+            case $user_state in
+                RUNNING_LOCKED | RUNNING_UNLOCKING | RUNNING_UNLOCKED) ;;
+                *) return 1 ;;
+            esac
+            serial=$(adb shell dumpsys user 2>/dev/null | tr -d '\r' | sed -n "s/.*UserInfo{${user_id}:[^}]*} serialNo=\([0-9][0-9]*\).*/\1/p" | head -n 1)
+            [[ $serial =~ ^[1-9][0-9]*$ ]] || return 1
+        fi
+        pkgs=$(adb shell pm list packages --user "$user_id" -U | tr -d '\r' | awk -v uid="uid:$target" '$2 == uid { sub(/^package:/, "", $1); print $1 }')
+        [[ -n $pkgs ]] || return 1
+        local active
+        active=$(adb shell "$ABD app list --json" 2>/dev/null) || return 2
+        while IFS= read -r pkg; do
+            [[ -n $pkg ]] || continue
+            group=$(adb shell dumpsys package "$pkg" 2>/dev/null | tr -d '\r' | sed -n 's/.*sharedUser=SharedUserSetting{[^ ]* \([^/]*\)\/.*/@\1/p' | head -n 1 || true)
+            if jq -e --arg pkg "$pkg" --arg group "$group" --argjson serial "${serial:-null}" 'any(.[]; (.profile_serial // null) == $serial and (.package == $pkg or ($group != "" and .package == $group)) and .paused_until == null)' <<<"$active" >/dev/null; then
+                return 0
+            fi
+        done <<<"$pkgs"
+        return 1
+    fi
     awk -v uid="$target" -v chain="$selector_chain" -v mark="$mark_chain" '
         $1 == "-A" && $2 == chain && $(NF-1) == "-g" && $NF == mark {
             for (i = 1; i < NF; i++) if ($i == "--uid-owner") {
@@ -571,7 +606,15 @@ if [[ $(adb shell getprop ro.kernel.qemu | tr -d '\r') == 1 ]]; then
     if adb shell "$ABD app selections --json" | jq -e --arg app "$scope_package" '.chosen | index($app) != null' >/dev/null; then
         die "the All apps fixture should never have been chosen"
     fi
-    expect "All apps filters a newly installed, never chosen app" "error *" "$(fetch https://example.org/ 0 false "$scope_package")"
+    # With an unpinned xt_bpf uid_map, app list can show the new package just
+    # before the daemon finishes updating the kernel map; wait briefly for it.
+    scope_got=''
+    for ((attempt = 0; attempt < 10; attempt++)); do
+        scope_got=$(fetch https://example.org/ 0 false "$scope_package")
+        [[ $scope_got == error\ * ]] && break
+        sleep 1
+    done
+    expect "All apps filters a newly installed, never chosen app" "error *" "$scope_got"
     expect "a system UID reaches the same domain without filtering" "HTTP/*" "$(
         adb shell "{ printf 'GET / HTTP/1.1\r\nHost: example.org\r\nConnection: close\r\n\r\n'; sleep 2; } | nc -w 8 -W 5 example.org 80" | awk 'NR == 1'
     )"
