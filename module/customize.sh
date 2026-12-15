@@ -63,7 +63,13 @@ if kernel_config=$(zcat /proc/config.gz 2>/dev/null); then
     done
 fi
 unset kernel_config newline
-for tool in timeout ip iptables iptables-restore ip6tables ip6tables-restore; do
+# A missing timeout link is harmless only if Toybox has the applet.
+if [ ! -x /system/bin/timeout ]; then
+    [ ! -e /system/bin/timeout ] &&
+        /system/bin/toybox timeout -k 1 1 /system/bin/sh -c 'exit 0' >/dev/null 2>&1 ||
+        abort "! The system has no working timeout command"
+fi
+for tool in ip iptables iptables-restore ip6tables ip6tables-restore; do
     [ -x "/system/bin/$tool" ] || abort "! The system has no $tool"
 done
 

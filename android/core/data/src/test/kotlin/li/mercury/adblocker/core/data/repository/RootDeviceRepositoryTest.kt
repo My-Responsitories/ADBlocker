@@ -46,12 +46,13 @@ class RootDeviceRepositoryTest {
         CONFIG_IP_NF_MANGLE=y
     """.trimIndent()
 
-    private suspend fun check(config: String?, missingTool: String? = null, corrupt: Boolean = false): DeviceCheck {
+    private suspend fun check(config: String?, missingTool: String? = null, corrupt: Boolean = false, toybox: Boolean = false): DeviceCheck {
         val bin = fakeBin()
         bin.script("uname", "echo $release")
         for (tool in listOf("timeout", "ip", "iptables", "iptables-restore", "ip6tables", "ip6tables-restore")) {
             if (tool != missingTool) bin.script(tool, "exit 0")
         }
+        if (toybox) bin.script("toybox", """test "$1 $2 $3 $4" = "timeout -k 1 1" """)
         val gzip = bin.resolve("config.gz").apply { deleteOnExit() }
         if (config != null) GZIPOutputStream(gzip.outputStream()).bufferedWriter().use { it.appendLine(config) }
         if (corrupt) {
@@ -68,6 +69,7 @@ class RootDeviceRepositoryTest {
                     assertEquals("kernel check", label)
                     val fixtureCommand = command
                         .replace("\"/system/bin/\$tool\"", "${bin.absolutePath.shellQuoted()}/\"\$tool\"")
+                        .replace("/system/bin/", "${bin.absolutePath.shellQuoted()}/")
                         .replace("/proc/config.gz", gzip.absolutePath.shellQuoted())
                     // Android's printf is an external command and cannot accept a very large argument.
                     val shell = """
@@ -127,6 +129,12 @@ class RootDeviceRepositoryTest {
     @Test
     fun givenNoRequiredOptions_whenConfigIsReadCompletely_thenRootModeIsUnavailable() = runTest {
         assertEquals(DeviceCheck(DeviceCheckKind.Kernel, false, release), check("# No required options are enabled"))
+    }
+
+    @Test
+    fun givenTimeoutIsOnlyAToyboxApplet_whenChecked_thenRootModeIsAvailable() = runTest {
+        assertEquals(DeviceCheck(DeviceCheckKind.Kernel, true, release), check(config, missingTool = "timeout", toybox = true))
+        assertEquals(DeviceCheck(DeviceCheckKind.Kernel, false, release), check(config, missingTool = "ip", toybox = true))
     }
 
     @Test

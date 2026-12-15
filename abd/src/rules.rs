@@ -29,12 +29,13 @@ use std::{
     fs::{File, OpenOptions},
     io::{ErrorKind, Write as _},
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
 };
 
 use anyhow::Context as _;
 
 use crate::capture::{MARK_BYPASS, MARK_CAPTURE};
+use crate::system_tools;
 
 use routing::{arm, disarm_all, remove_route};
 pub(crate) use xtables::{Jump, install_chains, remove_chains};
@@ -64,7 +65,6 @@ const CHAINS: [(&str, &str); 6] = [
     ("filter", DOT),
 ];
 
-const TOOLS: &str = "/system/bin";
 const MAX_UIDS: usize = 4096;
 const MAX_RULES_BYTES: usize = 1024 * 1024;
 
@@ -142,17 +142,6 @@ impl System {
     }
 }
 
-/// A tool of the system's, never one found first elsewhere in the path,
-/// and killed if it runs past its time: none may hold up its caller.
-pub(crate) fn device_command(tool: &str) -> Command {
-    let mut command = Command::new(Path::new(TOOLS).join("timeout"));
-    let seconds = if tool == "ip" { "2" } else { "8" };
-    command
-        .args(["-k", "1", seconds])
-        .arg(Path::new(TOOLS).join(tool));
-    command
-}
-
 // timeout can start but fail to find the tool it was asked to run.
 // A timeout or a killed command has already exhausted its wait budget.
 fn tool_status(tool: &str, status: std::process::ExitStatus) -> anyhow::Result<i32> {
@@ -169,7 +158,7 @@ fn tool_status(tool: &str, status: std::process::ExitStatus) -> anyhow::Result<i
 
 impl Tools for System {
     fn run(&mut self, tool: &str, args: &[&str], input: &str) -> anyhow::Result<i32> {
-        let mut child = device_command(tool)
+        let mut child = system_tools::command(tool)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -189,7 +178,7 @@ impl Tools for System {
 
     fn route_present(&mut self, family: Family) -> anyhow::Result<bool> {
         let capture = mark(MARK_CAPTURE);
-        let mut child = device_command("ip")
+        let mut child = system_tools::command("ip")
             .args([
                 family.ip(),
                 "rule",
@@ -489,7 +478,7 @@ impl Rules {
                 "ip6tables-restore"
             ]
             .iter()
-            .all(|name| Path::new(TOOLS).join(name).exists()),
+            .all(|name| system_tools::available(name)),
             "this device has no packet filter tools"
         );
         Ok(Self::with(Box::new(System), port))

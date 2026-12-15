@@ -16,7 +16,7 @@
 
 use std::io::Read as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use abd_engine::files;
 use anyhow::{Context as _, Result, ensure};
@@ -28,8 +28,7 @@ const PACKAGES: &str = "/data/system/packages.list";
 const MAX_PACKAGES: usize = 4 << 20;
 
 pub(super) fn android_output(args: &[&str], max: usize) -> Result<String> {
-    let mut child = Command::new("/system/bin/timeout")
-        .args(["-k", "1", "5", "/system/bin/cmd"])
+    let mut child = crate::system_tools::command("cmd")
         .args(args)
         .stdin(Stdio::null())
         .stderr(Stdio::null())

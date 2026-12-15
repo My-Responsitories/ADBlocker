@@ -115,7 +115,7 @@ fn absent(store: &Path) -> Result<bool> {
 /// to take its label. Unlabelled, it keeps what it inherited, which is
 /// said and gone on with.
 fn restorecon(path: &Path) {
-    let labelled = crate::rules::device_command("restorecon")
+    let labelled = crate::system_tools::command("restorecon")
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

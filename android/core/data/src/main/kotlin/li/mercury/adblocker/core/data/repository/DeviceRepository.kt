@@ -110,7 +110,11 @@ internal class RootDeviceRepository @Inject constructor(
         // only trusts the option lines after zcat has finished successfully.
         val KERNEL_CHECK = """
             uname -r || exit 1
-            for tool in timeout ip iptables iptables-restore ip6tables ip6tables-restore; do
+            if [ ! -x /system/bin/timeout ]; then
+                [ ! -e /system/bin/timeout ] &&
+                    /system/bin/toybox timeout -k 1 1 /system/bin/sh -c 'exit 0' >/dev/null 2>&1 || exit 1
+            fi
+            for tool in ip iptables iptables-restore ip6tables ip6tables-restore; do
                 [ -x "/system/bin/${'$'}tool" ] || exit 1
             done
             { zcat /proc/config.gz 2>/dev/null && echo && echo $CONFIG_COMPLETE; } |

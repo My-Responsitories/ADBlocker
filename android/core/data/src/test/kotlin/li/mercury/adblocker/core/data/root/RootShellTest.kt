@@ -101,6 +101,24 @@ class RootShellTest {
     }
 
     @Test
+    fun givenNoTimeoutOnThePath_whenRunningCommands_thenToyboxPreservesStatusAndInput() {
+        val bin = fakeBin()
+        bin.script(
+            "toybox",
+            """[ "$1" = timeout ] || exit 9
+            |shift
+            |exec /usr/bin/timeout "$@"
+            """.trimMargin(),
+        )
+        Files.createSymbolicLink(bin.resolve("sh").toPath(), java.io.File("/bin/sh").toPath()).toFile().deleteOnExit()
+        fun fixture(command: String) = command.replace("/system/bin/toybox", bin.resolve("toybox").path.shellQuoted())
+        val path = "PATH=${bin.path.shellQuoted()}; "
+        assertEquals(31, sh(path + fixture(bounded("exit 31", 5))).code)
+        assertEquals(TIMED_OUT, sh(path + fixture(bounded("/bin/sleep 10", 1))).code)
+        assertEquals("input", sh(path + "printf input | " + fixture(timedCommand("/bin/cat", 5, replaceShell = true))).output)
+    }
+
+    @Test
     fun aBoundedCommandReadsNothingFromTheSharedShell() {
         // The root shell reads its next commands from standard input.
         val ran = sh("echo next | ${bounded("cat", 5)}")
@@ -343,6 +361,6 @@ class RootShellTest {
         assertEquals(listOf("modules/adblocker"), said("$abd </dev/null"))
         // In the forms the root shell runs it in.
         assertEquals(listOf("modules/adblocker", "status"), said(bounded("$abd status", 5)))
-        assertEquals(listOf("modules/adblocker", "input"), said("echo input | exec timeout 5 $abd"))
+        assertEquals(listOf("modules/adblocker", "input"), said("echo input | ${timedCommand(abd, 5, replaceShell = true)}"))
     }
 }

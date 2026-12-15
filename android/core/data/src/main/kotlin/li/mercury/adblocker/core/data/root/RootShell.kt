@@ -98,7 +98,7 @@ open class RootShell @Inject constructor(
         // Once the writer starts, finish the bounded command even if its screen closes.
         // Closing stdin on cancellation would let rules set commit a partial file.
         withContext(NonCancellable) {
-            val process = startRootProcess { children.start("exec timeout $DEFAULT_TIMEOUT_SECONDS $command") }
+            val process = startRootProcess { children.start(timedCommand(command, DEFAULT_TIMEOUT_SECONDS, replaceShell = true)) }
             val result = communicate(process, input, ioDispatcher)
             Timber.d("%s: exit %d", label, result.code)
             if (result.code == TIMED_OUT) throw AbdException.TimedOut()
@@ -298,7 +298,14 @@ internal const val TIMED_OUT = 124
  * is empty: the shared shell reads the next commands from its own, which a
  * command reading it would take.
  */
-internal fun bounded(command: String, seconds: Int): String = "timeout $seconds sh -c ${command.shellQuoted()} </dev/null"
+internal fun bounded(command: String, seconds: Int): String = timedCommand("sh -c ${command.shellQuoted()} </dev/null", seconds)
+
+// Choose before starting the command. Retrying on exit 127 could repeat a write.
+internal fun timedCommand(command: String, seconds: Int, replaceShell: Boolean = false): String {
+    val prefix = if (replaceShell) "exec " else ""
+    return "if command -v timeout >/dev/null 2>&1; then ${prefix}timeout $seconds $command; " +
+        "else $prefix/system/bin/toybox timeout $seconds $command; fi"
+}
 
 /** How abd begins what it says of a command it does not know (abd/src/main.rs, abd-engine/src/cli/mod.rs). */
 private const val UNKNOWN_COMMAND = "abd: unknown command"

@@ -21,7 +21,7 @@
 set -eu
 if [ "$#" -eq 0 ]; then
     result=0
-    for scenario in install install-cleanup-fails install-unsupported reinstall reinstall-not-stopped boot boot-implausible-list boot-unreadable-list \
+    for scenario in install install-toybox install-no-timeout install-cleanup-fails install-unsupported reinstall reinstall-not-stopped boot boot-implausible-list boot-unreadable-list \
         boot-app-gone boot-disabled boot-yields boot-pending-module remove remove-fails remove-refused \
         remove-leftover remove-leftover-reinstall remove-leftover-module started-by-another-name \
         remove-not-stopped boot-app-gone-not-stopped remove-incomplete boot-app-gone-incomplete \
@@ -245,6 +245,22 @@ case "$SCENARIO" in
         test ! -e "$adb/.adblocker-launcher" || fail "the launcher was left where it was written"
         test ! -e "$module" || fail "a module appeared in the root manager"
         test "$(cat "$fixture/zcat")" = called || fail "the kernel configuration was read more than once"
+        staged_nothing
+        ;;
+    install-toybox | install-no-timeout)
+        mv "$fixture/system/bin/timeout" "$fixture/timeout"
+        cat >"$fixture/system/bin/toybox" <<'EOF'
+#!/bin/sh
+[ "$SCENARIO" = install-toybox ] && [ "$1 $2 $3 $4" = "timeout -k 1 1" ]
+EOF
+        chmod +x "$fixture/system/bin/toybox"
+        if [ "$SCENARIO" = install-toybox ]; then
+            direct_sh install "$fixture/module.zip" || fail "the timeout applet was not used"
+            starts direct
+        else
+            if direct_sh install "$fixture/module.zip"; then fail "installed without a deadline"; fi
+            test ! -e "$direct" && test ! -s "$fixture/calls" || fail "changed an installation"
+        fi
         staged_nothing
         ;;
     install-unsupported)
