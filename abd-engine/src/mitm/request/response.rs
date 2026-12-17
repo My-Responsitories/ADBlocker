@@ -16,7 +16,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
 use hyper::header::{
     ACCESS_CONTROL_ALLOW_ORIGIN, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_SECURITY_POLICY,
     CONTENT_TYPE, ETAG, EXPIRES, HeaderValue, LAST_MODIFIED, LOCATION,
@@ -94,10 +93,10 @@ pub(super) fn redirect(location: HeaderValue) -> Response<Body> {
     response
 }
 
-pub(super) fn hiding_for(
+pub(super) fn hiding_for<B>(
     shared: &Shared,
     filters: &Filters,
-    req: &Request<Incoming>,
+    req: &Request<B>,
     url: &str,
     browser_url: &str,
     kind: &str,

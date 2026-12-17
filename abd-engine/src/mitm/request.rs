@@ -14,7 +14,6 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -39,7 +38,7 @@ mod target;
 mod transform;
 
 pub(super) use forward::finish_tunnel;
-use forward::send;
+use forward::{ForwardPlan, send};
 use judgement::{MatchedRequest, RequestMetadata, kind, told_page};
 pub use judgement::{RequestDecision, RequestKind, evaluate_request};
 use response::empty;
@@ -68,31 +67,10 @@ pub(super) struct Shared {
     pub(super) tunnel: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-async fn try_doh<'a, F>(
-    shared: &Shared,
-    req: Request<Incoming>,
-    host: &str,
-    rewrite: &mut RewritePlan,
-    upstream: F,
-) -> ControlFlow<anyhow::Result<Response<Body>>, (Request<Incoming>, F)>
-where
-    F: Future<Output = anyhow::Result<&'a Upstream>>,
-{
-    match doh::try_handle(shared, req, host, rewrite, upstream).await {
-        ControlFlow::Break(result) => ControlFlow::Break(result),
-        ControlFlow::Continue((req, upstream)) => match doh_json::parse_request(&req) {
-            Some(query) => ControlFlow::Break(
-                doh_json::handle(shared, req, query, host, rewrite, upstream).await,
-            ),
-            None => ControlFlow::Continue((req, upstream)),
-        },
-    }
-}
-
 pub(super) async fn serve<'a>(
     shared: &Shared,
     mut req: Request<Incoming>,
-    mut upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
+    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
 ) -> anyhow::Result<Response<Body>> {
     let ctx = &shared.ctx;
     let package = &shared.package;
@@ -142,7 +120,7 @@ pub(super) async fn serve<'a>(
         metadata: RequestMetadata::new(&req, &method, told.as_ref().map(|(v, p)| (v, p))),
     });
     let fallback = if matched.is_some() { "" } else { url };
-    let (judged, mut rewrite) = match &mut matched {
+    let (judged, rewrite) = match &mut matched {
         Some(request) if request.temporarily_allowed(kind) => (None, RewritePlan::default()),
         Some(request) => match prepare_request(request, &filters, &mut req, kind) {
             RequestPlan::Respond(response) => return Ok(response),
@@ -150,31 +128,15 @@ pub(super) async fn serve<'a>(
         },
         None => (None, RewritePlan::default()),
     };
-    // Evaluate URL rules against the resolver request first; only allowed
-    // requests enter DoH query inspection.
-    if filtered.is_some() {
-        let host = judged.as_ref().map_or("", |(request, _)| request.host);
-        match try_doh(shared, req, host, &mut rewrite, upstream).await {
-            ControlFlow::Break(result) => return result,
-            ControlFlow::Continue((rest, up)) => {
-                req = rest;
-                upstream = up;
-            }
-        }
-    }
     let url = judged
         .as_ref()
         .map_or(fallback, |(request, _)| request.url.as_ref());
-    send(
-        shared,
-        &filters,
-        req,
-        kind,
-        url,
-        (judged, rewrite),
-        upstream,
-    )
-    .await
+    let plan = ForwardPlan {
+        judged,
+        rewrite,
+        doh_eligible: shared.https.is_some() && filtered.is_some(),
+    };
+    send(shared, &filters, req, kind, url, plan, upstream).await
 }
 
 #[expect(

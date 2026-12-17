@@ -12,31 +12,20 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
-//! JSON DNS-over-HTTPS (`application/dns-json`, Google/Cloudflare JSON API)
-//! interception and CNAME uncloaking inside decrypted connections.
-
-use std::future::Future;
+//! Pure synchronous JSON DNS-over-HTTPS (`application/dns-json`,
+//! Google/Cloudflare JSON API) query parsing, payload inspection, and
+//! blocked answer synthesis.
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
-use hyper::body::Incoming;
-use hyper::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, TRANSFER_ENCODING};
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::HeaderMap;
 use serde_json::{Value, json};
 
-use super::doh::{
-    BLOCKED_TTL, MAX_DOH_RESPONSE, accepts_media, has_non_identity_encoding,
-    mark_rewritten_headers, query_param, read_bounded, strip_accept_encoding,
-};
-use super::forward::{apply_request_rewrites, send_upstream};
-use super::response::empty;
-use super::{Body, Shared, Upstream, trace};
-use crate::dns::{self, DnsOutcome, DnsTransport, Lookup};
+use super::Shared;
+use crate::dns;
 use crate::dns_config::BlockResponse;
-use crate::mitm::upstream::ReqBody;
-use crate::rewrite::RewritePlan;
 
-const DNS_JSON_MIME: &str = "application/dns-json";
+pub(super) const DNS_JSON_MIME: &str = "application/dns-json";
+const BLOCKED_TTL: u32 = 0;
 const MAX_CNAME_TARGETS: usize = 16;
 
 const TYPE_A: u16 = 1;
@@ -44,117 +33,80 @@ const TYPE_CNAME: u16 = 5;
 const TYPE_AAAA: u16 = 28;
 
 pub(super) struct JsonQuery {
-    host: String,
-    kind: u16,
+    pub(super) host: String,
+    pub(super) kind: u16,
 }
 
-pub(super) fn parse_request(req: &Request<Incoming>) -> Option<JsonQuery> {
-    if *req.method() != Method::GET || !accepts_media(req.headers(), DNS_JSON_MIME) {
-        return None;
-    }
-    let query = req.uri().query()?;
-    let raw_name = query_param(query, "name")?;
-    let trimmed = raw_name.trim_end_matches('.');
-    if trimmed.is_empty() {
-        return None;
-    }
-    let host = crate::host::canonical_authority(trimmed, "https", 443)
-        .filter(|name| !name.explicit_port)?
-        .host;
-    let kind = match query_param(query, "type") {
-        Some(raw_type) => parse_rr_type(&raw_type)?,
+pub(super) enum JsonVerdict {
+    AliasBlocked { body: Bytes, rcode: u8 },
+    Reply { rcode: Option<u8>, truncated: bool },
+}
+
+pub(super) fn parse_query(raw_name: &str, raw_type: Option<&str>) -> Option<JsonQuery> {
+    let host = normalize_name(raw_name)?;
+    let kind = match raw_type {
+        Some(raw_type) => parse_rr_type(raw_type)?,
         None => TYPE_A,
     };
     Some(JsonQuery { host, kind })
 }
 
-pub(super) async fn handle<'a>(
-    shared: &Shared,
-    mut req: Request<Incoming>,
-    query: JsonQuery,
-    host: &str,
-    rewrite: &mut RewritePlan,
-    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
-) -> anyhow::Result<Response<Body>> {
-    let lookup = Lookup::start_host(
-        Some(&shared.ctx),
-        shared.uid,
-        query.host.clone(),
-        query.kind,
-        DnsTransport::Doh,
-    );
-    if shared.ctx.blocks_lookup(shared.uid, &query.host) {
-        let mode = shared.ctx.dns_config().block_response;
-        let (body, rcode) = blocked_json(&query.host, query.kind, mode);
-        lookup.finish_rcode(DnsOutcome::Blocked, Some(rcode));
-        return Ok(json_response(body));
-    }
-    apply_request_rewrites(req.headers_mut(), host, rewrite);
-    strip_accept_encoding(req.headers_mut());
-    let upstream = upstream.await?;
-    let resp = match send_upstream(upstream, req.map(ReqBody::Incoming)).await {
-        Ok(resp) => resp,
-        Err(e) => {
-            trace!(shared.ctx, "error   {} doh-json: {e}", shared.package);
-            return Ok(empty(StatusCode::BAD_GATEWAY));
-        }
-    };
-    if resp.status() != StatusCode::OK
-        || !is_json_dns_response(resp.headers())
-        || has_non_identity_encoding(resp.headers())
-    {
-        return Ok(resp.map(BodyExt::boxed));
-    }
-    let (mut parts, body) = resp.into_parts();
-    let reply = match read_bounded(body, MAX_DOH_RESPONSE).await {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(empty(StatusCode::BAD_GATEWAY)),
-    };
-    let final_body = inspect_json_reply(shared, &query, &reply, lookup, &mut parts.headers);
-    Ok(Response::from_parts(
-        parts,
-        Full::new(final_body)
-            .map_err(|never| match never {})
-            .boxed(),
-    ))
+pub(super) fn is_response_mime(headers: &HeaderMap) -> bool {
+    crate::media_type::read(headers).is_some_and(|mime| {
+        mime.eq_ignore_ascii_case(DNS_JSON_MIME)
+            || mime.eq_ignore_ascii_case("application/json")
+            || mime.eq_ignore_ascii_case("application/x-javascript")
+    })
 }
 
-fn inspect_json_reply(
-    shared: &Shared,
-    query: &JsonQuery,
-    reply: &Bytes,
-    lookup: Lookup,
-    headers: &mut hyper::HeaderMap,
-) -> Bytes {
+pub(super) fn inspect_payload(shared: &Shared, query: &JsonQuery, reply: &[u8]) -> JsonVerdict {
     let parsed: Option<Value> = serde_json::from_slice(reply).ok();
     let rcode = parsed
         .as_ref()
         .and_then(|v| v.get("Status"))
         .and_then(Value::as_u64)
         .and_then(|n| u8::try_from(n).ok());
-    let targets = parsed
+    let truncated = parsed
         .as_ref()
-        .map(|v| extract_cname_chain(v, &query.host))
-        .unwrap_or_default();
-    if !targets.is_empty() && dns::alias_blocked(&shared.ctx, shared.uid, &query.host, &targets) {
-        let mode = shared.ctx.dns_config().block_response;
-        let (blocked, blocked_rcode) = blocked_json(&query.host, query.kind, mode);
-        lookup.finish_rcode(DnsOutcome::AliasBlocked, Some(blocked_rcode));
-        mark_rewritten_headers(headers, blocked.len());
-        return blocked;
+        .and_then(|v| v.get("TC"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(doc) = parsed.as_ref()
+        && question_matches(doc, query)
+    {
+        let targets = extract_cname_chain(doc, &query.host);
+        if !targets.is_empty() && dns::alias_blocked(&shared.ctx, shared.uid, &query.host, &targets)
+        {
+            let mode = shared.ctx.dns_config().block_response;
+            let (body, blocked_rcode) = blocked_json(&query.host, query.kind, mode);
+            return JsonVerdict::AliasBlocked {
+                body,
+                rcode: blocked_rcode,
+            };
+        }
     }
-    lookup.finish_rcode(DnsOutcome::Reply, rcode);
-    headers.remove(TRANSFER_ENCODING);
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(reply.len()));
-    reply.clone()
+    JsonVerdict::Reply { rcode, truncated }
 }
 
-fn is_json_dns_response(headers: &hyper::HeaderMap) -> bool {
-    crate::media_type::read(headers).is_some_and(|mime| {
-        mime.eq_ignore_ascii_case(DNS_JSON_MIME)
-            || mime.eq_ignore_ascii_case("application/json")
-            || mime.eq_ignore_ascii_case("application/x-javascript")
-    })
+fn question_matches(doc: &Value, query: &JsonQuery) -> bool {
+    let Some(questions) = doc.get("Question").and_then(Value::as_array) else {
+        return false;
+    };
+    if questions.len() != 1 {
+        return false;
+    }
+    let question = &questions[0];
+    let name_matches = question
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(normalize_name)
+        .is_some_and(|name| name == query.host);
+    let type_matches = question
+        .get("type")
+        .and_then(Value::as_u64)
+        .and_then(|n| u16::try_from(n).ok())
+        == Some(query.kind);
+    name_matches && type_matches
 }
 
 fn extract_cname_chain(doc: &Value, question_host: &str) -> Vec<String> {
@@ -207,7 +159,7 @@ fn normalize_name(raw: &str) -> Option<String> {
         .map(|name| name.host)
 }
 
-fn blocked_json(host: &str, kind: u16, mode: BlockResponse) -> (Bytes, u8) {
+pub(super) fn blocked_json(host: &str, kind: u16, mode: BlockResponse) -> (Bytes, u8) {
     let rcode = match mode {
         BlockResponse::Zero => 0,
         BlockResponse::Nxdomain => 3,
@@ -239,16 +191,6 @@ fn blocked_json(host: &str, kind: u16, mode: BlockResponse) -> (Bytes, u8) {
     }
     let bytes = serde_json::to_vec(&doc).expect("serializing static DoH JSON answer");
     (Bytes::from(bytes), rcode)
-}
-
-fn json_response(body: Bytes) -> Response<Body> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(CONTENT_TYPE, DNS_JSON_MIME)
-        .header(CONTENT_LENGTH, body.len())
-        .header(CACHE_CONTROL, "no-store")
-        .body(Full::new(body).map_err(|never| match never {}).boxed())
-        .expect("fixed DoH JSON response headers")
 }
 
 fn parse_rr_type(raw: &str) -> Option<u16> {

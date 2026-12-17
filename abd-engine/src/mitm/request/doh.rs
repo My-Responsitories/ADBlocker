@@ -18,60 +18,273 @@
 //! Blocked queries receive a valid HTTP `200 OK` DoH response synthesized from
 //! the user's DNS block response setting (`0.0.0.0`/`::`, `NXDOMAIN`, or
 //! `REFUSED`) instead of an HTTP error or connection reset. Allowed queries
-//! are forwarded to the app's DoH server and checked for CNAME cloaking.
+//! flow through the unified HTTP forwarder and are checked for CNAME cloaking.
 
 use std::borrow::Cow;
-use std::future::Future;
-use std::ops::ControlFlow;
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
-use hyper::body::{Body as _, Incoming};
+use bytes::{Bytes, BytesMut};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body as _, Frame, Incoming};
 use hyper::header::{
-    ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
-    EXPIRES, HeaderMap, HeaderValue, LAST_MODIFIED, TRANSFER_ENCODING,
+    ACCEPT, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, ETAG, EXPIRES, HeaderMap, HeaderValue,
+    LAST_MODIFIED, TRANSFER_ENCODING,
 };
 use hyper::{Method, Request, Response, StatusCode};
+use tokio::time::Instant;
 
-use super::forward::{apply_request_rewrites, send_upstream};
+use super::doh_json::{self, DNS_JSON_MIME, JsonQuery, JsonVerdict};
 use super::response::empty;
-use super::{Body, Shared, Upstream, trace};
+use super::{Body, Shared};
 use crate::dns::{self, DnsOutcome, DnsTransport, Lookup, Question};
+use crate::encoding::{ContentEncoding, PrefixBody, is_zero_q, parse_content_encoding};
 use crate::mitm::upstream::ReqBody;
-use crate::rewrite::RewritePlan;
 
-pub(super) const BLOCKED_TTL: u32 = 0;
-pub(super) const DOH_BODY_WAIT: Duration = Duration::from_secs(5);
+const BLOCKED_TTL: u32 = 0;
+const DOH_BODY_WAIT: Duration = Duration::from_secs(5);
 const DNS_MESSAGE_MIME: &str = "application/dns-message";
 const MAX_DOH_QUERY: usize = 4096;
 const MAX_DOH_QUERY_B64: usize = 5600;
 pub(super) const MAX_DOH_RESPONSE: usize = 65_535;
 
-/// Intercepts RFC 8484 wire DoH and `application/dns-json` requests on
-/// filtered connections. Returns `ControlFlow::Continue((req, upstream))`
-/// untouched when the request is not a recognized DoH query.
-pub(super) async fn try_handle<'a, F>(
-    shared: &Shared,
-    req: Request<Incoming>,
-    host: &str,
-    rewrite: &mut RewritePlan,
-    upstream: F,
-) -> ControlFlow<anyhow::Result<Response<Body>>, (Request<Incoming>, F)>
-where
-    F: Future<Output = anyhow::Result<&'a Upstream>>,
-{
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DohFormat {
+    Wire,
+    Json,
+}
+
+enum DohQuery {
+    Wire(Bytes),
+    Json(JsonQuery),
+}
+
+pub(super) struct DohInspect {
+    format: DohFormat,
+    query: DohQuery,
+    lookup: Lookup,
+}
+
+impl DohInspect {
+    pub(super) fn format(&self) -> DohFormat {
+        self.format
+    }
+
+    pub(super) fn cancel(self) {
+        self.lookup.cancel();
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "matched immediately by the caller; boxing would allocate for every forwarded request"
+)]
+pub(super) enum DohRequest {
+    LocalReply(Response<Body>),
+    Forward {
+        req: Request<ReqBody>,
+        inspect: Option<DohInspect>,
+    },
+}
+
+enum Bounded<B: hyper::body::Body> {
+    Complete(Bytes),
+    Passthrough(PrefixBody<B>),
+    Error(PrefixBody<B>),
+}
+
+pub(super) fn response_matches_format<B>(resp: &Response<B>, format: DohFormat) -> bool {
+    if resp.status() != StatusCode::OK {
+        return false;
+    }
+    match format {
+        DohFormat::Wire => crate::media_type::read(resp.headers())
+            .is_some_and(|mime| mime.eq_ignore_ascii_case(DNS_MESSAGE_MIME)),
+        DohFormat::Json => doh_json::is_response_mime(resp.headers()),
+    }
+}
+
+/// Inspects an incoming HTTPS request for a recognized DoH query. Locally
+/// blocked queries return `DohRequest::LocalReply` immediately without
+/// contacting the upstream server; all other requests flow through the
+/// standard HTTP forwarder.
+pub(super) async fn prepare(shared: &Shared, req: Request<Incoming>) -> DohRequest {
     if is_wire_post(&req) {
-        return ControlFlow::Break(handle_wire_post(shared, req, host, rewrite, upstream).await);
+        return prepare_wire_post(shared, req).await;
     }
     if let Some(wire) = extract_wire_get(&req) {
-        return ControlFlow::Break(
-            handle_wire_get(shared, req, wire, host, rewrite, upstream).await,
-        );
+        return prepare_wire_get(shared, req, wire);
     }
-    ControlFlow::Continue((req, upstream))
+    if let Some(query) = extract_json_get(&req) {
+        return prepare_json_get(shared, req, query);
+    }
+    DohRequest::Forward {
+        req: req.map(ReqBody::Incoming),
+        inspect: None,
+    }
+}
+
+/// Inspects a forwarded DoH response for CNAME cloaking and records its final
+/// DNS Activity outcome, failing open to streaming passthrough on oversized or
+/// uninspectable responses.
+pub(super) async fn inspect_response(
+    shared: &Shared,
+    resp: Response<Body>,
+    inspect: DohInspect,
+) -> Response<Body> {
+    if resp.status() != StatusCode::OK {
+        return resp;
+    }
+    if !response_matches_format(&resp, inspect.format) {
+        inspect.cancel();
+        return resp;
+    }
+    if parse_content_encoding(resp.headers()) != ContentEncoding::Identity {
+        inspect.lookup.finish_rcode(DnsOutcome::Reply, None);
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    match collect_bounded(body, MAX_DOH_RESPONSE, DOH_BODY_WAIT).await {
+        Bounded::Passthrough(prefix) => {
+            inspect.lookup.finish_rcode(DnsOutcome::Reply, None);
+            Response::from_parts(parts, prefix.boxed())
+        }
+        Bounded::Error(prefix) => Response::from_parts(parts, prefix.boxed()),
+        Bounded::Complete(reply) => {
+            let final_body = inspect_payload(shared, inspect, reply, &mut parts.headers);
+            Response::from_parts(
+                parts,
+                Full::new(final_body)
+                    .map_err(|never| match never {})
+                    .boxed(),
+            )
+        }
+    }
+}
+
+fn inspect_payload(
+    shared: &Shared,
+    inspect: DohInspect,
+    reply: Bytes,
+    headers: &mut HeaderMap,
+) -> Bytes {
+    match inspect.query {
+        DohQuery::Wire(wire_query) => {
+            if let Some(question) = Question::parse(&wire_query, false)
+                && question.matches(&reply)
+                && let Some(blocked) =
+                    dns::filter_reply(&shared.ctx, shared.uid, &question, &reply, BLOCKED_TTL)
+            {
+                inspect.lookup.finish(DnsOutcome::AliasBlocked, &blocked);
+                mark_rewritten_headers(headers, blocked.len());
+                return Bytes::from(blocked);
+            }
+            inspect.lookup.finish(DnsOutcome::Reply, &reply);
+            set_fixed_length(headers, reply.len());
+            reply
+        }
+        DohQuery::Json(query) => match doh_json::inspect_payload(shared, &query, &reply) {
+            JsonVerdict::AliasBlocked { body, rcode } => {
+                inspect
+                    .lookup
+                    .finish_rcode(DnsOutcome::AliasBlocked, Some(rcode));
+                mark_rewritten_headers(headers, body.len());
+                body
+            }
+            JsonVerdict::Reply { rcode, truncated } => {
+                let outcome = if truncated {
+                    DnsOutcome::Truncated
+                } else {
+                    DnsOutcome::Reply
+                };
+                inspect.lookup.finish_rcode(outcome, rcode);
+                set_fixed_length(headers, reply.len());
+                reply
+            }
+        },
+    }
+}
+
+async fn prepare_wire_post(shared: &Shared, req: Request<Incoming>) -> DohRequest {
+    let (mut parts, body) = req.into_parts();
+    let wire = match collect_bounded(body, MAX_DOH_QUERY, DOH_BODY_WAIT).await {
+        Bounded::Complete(bytes) => bytes,
+        Bounded::Passthrough(prefix) => {
+            return DohRequest::Forward {
+                req: Request::from_parts(parts, ReqBody::Prefix(prefix)),
+                inspect: None,
+            };
+        }
+        Bounded::Error(_) => return DohRequest::LocalReply(empty(StatusCode::BAD_REQUEST)),
+    };
+    set_fixed_length(&mut parts.headers, wire.len());
+    let Some(question) = Question::parse(&wire, false) else {
+        return DohRequest::Forward {
+            req: Request::from_parts(parts, ReqBody::Full(Full::new(wire))),
+            inspect: None,
+        };
+    };
+    let lookup = Lookup::start(Some(&shared.ctx), shared.uid, &wire, DnsTransport::Doh);
+    if let Some(answer) = dns::blocked_answer(&shared.ctx, shared.uid, &question, BLOCKED_TTL) {
+        lookup.finish(DnsOutcome::Blocked, &answer);
+        return DohRequest::LocalReply(doh_response(DNS_MESSAGE_MIME, Bytes::from(answer)));
+    }
+    DohRequest::Forward {
+        req: Request::from_parts(parts, ReqBody::Full(Full::new(wire.clone()))),
+        inspect: Some(DohInspect {
+            format: DohFormat::Wire,
+            query: DohQuery::Wire(wire),
+            lookup,
+        }),
+    }
+}
+
+fn prepare_wire_get(shared: &Shared, req: Request<Incoming>, wire: Bytes) -> DohRequest {
+    let Some(question) = Question::parse(&wire, false) else {
+        return DohRequest::Forward {
+            req: req.map(ReqBody::Incoming),
+            inspect: None,
+        };
+    };
+    let lookup = Lookup::start(Some(&shared.ctx), shared.uid, &wire, DnsTransport::Doh);
+    if let Some(answer) = dns::blocked_answer(&shared.ctx, shared.uid, &question, BLOCKED_TTL) {
+        lookup.finish(DnsOutcome::Blocked, &answer);
+        return DohRequest::LocalReply(doh_response(DNS_MESSAGE_MIME, Bytes::from(answer)));
+    }
+    DohRequest::Forward {
+        req: req.map(ReqBody::Incoming),
+        inspect: Some(DohInspect {
+            format: DohFormat::Wire,
+            query: DohQuery::Wire(wire),
+            lookup,
+        }),
+    }
+}
+
+fn prepare_json_get(shared: &Shared, req: Request<Incoming>, query: JsonQuery) -> DohRequest {
+    let lookup = Lookup::start_host(
+        Some(&shared.ctx),
+        shared.uid,
+        query.host.clone(),
+        query.kind,
+        DnsTransport::Doh,
+    );
+    if shared.ctx.blocks_lookup(shared.uid, &query.host) {
+        let mode = shared.ctx.dns_config().block_response;
+        let (body, rcode) = doh_json::blocked_json(&query.host, query.kind, mode);
+        lookup.finish_rcode(DnsOutcome::Blocked, Some(rcode));
+        return DohRequest::LocalReply(doh_response(DNS_JSON_MIME, body));
+    }
+    DohRequest::Forward {
+        req: req.map(ReqBody::Incoming),
+        inspect: Some(DohInspect {
+            format: DohFormat::Json,
+            query: DohQuery::Json(query),
+            lookup,
+        }),
+    }
 }
 
 fn is_wire_post(req: &Request<Incoming>) -> bool {
@@ -116,184 +329,101 @@ fn extract_wire_get(req: &Request<Incoming>) -> Option<Bytes> {
     Some(Bytes::from(wire))
 }
 
-async fn handle_wire_post<'a>(
-    shared: &Shared,
-    req: Request<Incoming>,
-    host: &str,
-    rewrite: &mut RewritePlan,
-    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
-) -> anyhow::Result<Response<Body>> {
-    let (mut parts, body) = req.into_parts();
-    let wire = match read_bounded(body, MAX_DOH_QUERY).await {
-        Ok(bytes) => bytes,
-        Err(status) => return Ok(empty(status)),
-    };
-    parts.headers.remove(TRANSFER_ENCODING);
-    parts
-        .headers
-        .insert(CONTENT_LENGTH, HeaderValue::from(wire.len()));
-    let Some(question) = Question::parse(&wire, false) else {
-        apply_request_rewrites(&mut parts.headers, host, rewrite);
-        let forwarded = Request::from_parts(parts, ReqBody::Full(Full::new(wire)));
-        return forward_passthrough(shared, forwarded, upstream).await;
-    };
-    let lookup = Lookup::start(Some(&shared.ctx), shared.uid, &wire, DnsTransport::Doh);
-    if let Some(answer) = dns::blocked_answer(&shared.ctx, shared.uid, &question, BLOCKED_TTL) {
-        lookup.finish(DnsOutcome::Blocked, &answer);
-        return Ok(wire_response(Bytes::from(answer)));
+fn extract_json_get(req: &Request<Incoming>) -> Option<JsonQuery> {
+    if *req.method() != Method::GET || !accepts_media(req.headers(), DNS_JSON_MIME) {
+        return None;
     }
-    apply_request_rewrites(&mut parts.headers, host, rewrite);
-    strip_accept_encoding(&mut parts.headers);
-    let forwarded = Request::from_parts(parts, ReqBody::Full(Full::new(wire.clone())));
-    forward_wire_and_inspect(shared, forwarded, &wire, lookup, upstream).await
+    let query = req.uri().query()?;
+    let raw_name = query_param(query, "name")?;
+    let raw_type = query_param(query, "type");
+    doh_json::parse_query(&raw_name, raw_type.as_deref())
 }
 
-async fn handle_wire_get<'a>(
-    shared: &Shared,
-    mut req: Request<Incoming>,
-    wire: Bytes,
-    host: &str,
-    rewrite: &mut RewritePlan,
-    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
-) -> anyhow::Result<Response<Body>> {
-    let Some(question) = Question::parse(&wire, false) else {
-        apply_request_rewrites(req.headers_mut(), host, rewrite);
-        return forward_passthrough(shared, req.map(ReqBody::Incoming), upstream).await;
-    };
-    let lookup = Lookup::start(Some(&shared.ctx), shared.uid, &wire, DnsTransport::Doh);
-    if let Some(answer) = dns::blocked_answer(&shared.ctx, shared.uid, &question, BLOCKED_TTL) {
-        lookup.finish(DnsOutcome::Blocked, &answer);
-        return Ok(wire_response(Bytes::from(answer)));
-    }
-    apply_request_rewrites(req.headers_mut(), host, rewrite);
-    strip_accept_encoding(req.headers_mut());
-    forward_wire_and_inspect(shared, req.map(ReqBody::Incoming), &wire, lookup, upstream).await
-}
-
-async fn forward_wire_and_inspect<'a>(
-    shared: &Shared,
-    req: Request<ReqBody>,
-    wire_query: &[u8],
-    lookup: Lookup,
-    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
-) -> anyhow::Result<Response<Body>> {
-    let upstream = upstream.await?;
-    let resp = match send_upstream(upstream, req).await {
-        Ok(resp) => resp,
-        Err(e) => {
-            trace!(shared.ctx, "error   {} doh: {e}", shared.package);
-            return Ok(empty(StatusCode::BAD_GATEWAY));
-        }
-    };
-    if resp.status() != StatusCode::OK
-        || !crate::media_type::read(resp.headers())
-            .is_some_and(|mime| mime.eq_ignore_ascii_case(DNS_MESSAGE_MIME))
-        || has_non_identity_encoding(resp.headers())
-    {
-        return Ok(resp.map(BodyExt::boxed));
-    }
-    let (mut parts, body) = resp.into_parts();
-    let reply = match read_bounded(body, MAX_DOH_RESPONSE).await {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(empty(StatusCode::BAD_GATEWAY)),
-    };
-    let final_body = if let Some(question) = Question::parse(wire_query, false)
-        && question.matches(&reply)
-        && let Some(blocked) =
-            dns::filter_reply(&shared.ctx, shared.uid, &question, &reply, BLOCKED_TTL)
-    {
-        lookup.finish(DnsOutcome::AliasBlocked, &blocked);
-        mark_rewritten_headers(&mut parts.headers, blocked.len());
-        Bytes::from(blocked)
-    } else {
-        lookup.finish(DnsOutcome::Reply, &reply);
-        parts.headers.remove(TRANSFER_ENCODING);
-        parts
-            .headers
-            .insert(CONTENT_LENGTH, HeaderValue::from(reply.len()));
-        reply
-    };
-    Ok(Response::from_parts(
-        parts,
-        Full::new(final_body)
-            .map_err(|never| match never {})
-            .boxed(),
-    ))
-}
-
-async fn forward_passthrough<'a>(
-    shared: &Shared,
-    req: Request<ReqBody>,
-    upstream: impl Future<Output = anyhow::Result<&'a Upstream>>,
-) -> anyhow::Result<Response<Body>> {
-    let upstream = upstream.await?;
-    match send_upstream(upstream, req).await {
-        Ok(resp) => Ok(resp.map(BodyExt::boxed)),
-        Err(e) => {
-            trace!(shared.ctx, "error   {} doh: {e}", shared.package);
-            Ok(empty(StatusCode::BAD_GATEWAY))
+async fn collect_bounded<B>(mut body: B, limit: usize, wait: Duration) -> Bounded<B>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let deadline = Instant::now() + wait;
+    let mut prefix: VecDeque<Frame<Bytes>> = VecDeque::new();
+    let mut total = 0usize;
+    loop {
+        let Ok(next) = tokio::time::timeout_at(deadline, body.frame()).await else {
+            return Bounded::Passthrough(PrefixBody::new(prefix, None, body, None));
+        };
+        match next {
+            None => return Bounded::Complete(flatten_frames(prefix, total)),
+            Some(Err(err)) => {
+                return Bounded::Error(PrefixBody::new(prefix, Some(err), body, None));
+            }
+            Some(Ok(frame)) => {
+                if let Some(data) = frame.data_ref() {
+                    let next_total = total.checked_add(data.len());
+                    prefix.push_back(frame);
+                    let Some(next_total) = next_total.filter(|&n| n <= limit) else {
+                        return Bounded::Passthrough(PrefixBody::new(prefix, None, body, None));
+                    };
+                    total = next_total;
+                } else {
+                    prefix.push_back(frame);
+                    return Bounded::Passthrough(PrefixBody::new(prefix, None, body, None));
+                }
+            }
         }
     }
 }
 
-fn wire_response(body: Bytes) -> Response<Body> {
+fn flatten_frames(mut frames: VecDeque<Frame<Bytes>>, total: usize) -> Bytes {
+    if frames.len() == 1
+        && let Some(data) = frames.pop_front().and_then(|frame| frame.into_data().ok())
+    {
+        return data;
+    }
+    let mut out = BytesMut::with_capacity(total);
+    for frame in frames {
+        if let Ok(data) = frame.into_data() {
+            out.extend_from_slice(&data);
+        }
+    }
+    out.freeze()
+}
+
+fn doh_response(mime: &'static str, body: Bytes) -> Response<Body> {
     Response::builder()
         .status(StatusCode::OK)
-        .header(CONTENT_TYPE, DNS_MESSAGE_MIME)
+        .header(CONTENT_TYPE, mime)
         .header(CONTENT_LENGTH, body.len())
         .header(CACHE_CONTROL, "no-store")
         .body(Full::new(body).map_err(|never| match never {}).boxed())
         .expect("fixed DoH response headers")
 }
 
-pub(super) fn mark_rewritten_headers(headers: &mut HeaderMap, len: usize) {
+fn set_fixed_length(headers: &mut HeaderMap, len: usize) {
     headers.remove(TRANSFER_ENCODING);
+    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
+}
+
+fn mark_rewritten_headers(headers: &mut HeaderMap, len: usize) {
+    set_fixed_length(headers, len);
     headers.remove(ETAG);
     headers.remove(LAST_MODIFIED);
     headers.remove(EXPIRES);
-    headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
 }
 
-pub(super) fn strip_accept_encoding(headers: &mut HeaderMap) {
-    if !crate::encoding::has_no_transform(headers) {
-        headers.remove(ACCEPT_ENCODING);
-    }
-}
-
-pub(super) fn has_non_identity_encoding(headers: &HeaderMap) -> bool {
-    headers.get_all(CONTENT_ENCODING).iter().any(|value| {
-        value.to_str().map_or(true, |text| {
-            text.split(',')
-                .map(str::trim)
-                .filter(|token| !token.is_empty())
-                .any(|token| !token.eq_ignore_ascii_case("identity"))
-        })
-    })
-}
-
-pub(super) async fn read_bounded(body: Incoming, limit: usize) -> Result<Bytes, StatusCode> {
-    match tokio::time::timeout(DOH_BODY_WAIT, Limited::new(body, limit).collect()).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(err)) if err.is::<LengthLimitError>() => Err(StatusCode::PAYLOAD_TOO_LARGE),
-        Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
-        Err(_) => Err(StatusCode::REQUEST_TIMEOUT),
-    }
-}
-
-pub(super) fn accepts_media(headers: &HeaderMap, target: &str) -> bool {
+fn accepts_media(headers: &HeaderMap, target: &str) -> bool {
     headers.get_all(ACCEPT).iter().any(|value| {
         value.to_str().is_ok_and(|text| {
             text.split(',').any(|item| {
-                item.split(';')
-                    .next()
-                    .is_some_and(|mime| mime.trim().eq_ignore_ascii_case(target))
+                let (mime, params) = item
+                    .split_once(';')
+                    .map_or((item.trim(), ""), |(m, p)| (m.trim(), p.trim()));
+                mime.eq_ignore_ascii_case(target) && !is_zero_q(params)
             })
         })
     })
 }
 
-pub(super) fn query_param<'a>(query: &'a str, key: &str) -> Option<Cow<'a, str>> {
+fn query_param<'a>(query: &'a str, key: &str) -> Option<Cow<'a, str>> {
     for pair in query.split('&') {
         let Some((name, value)) = pair.split_once('=') else {
             continue;

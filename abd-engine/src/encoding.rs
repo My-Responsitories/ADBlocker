@@ -28,7 +28,7 @@ use bytes::Bytes;
 use flate2::write::{DeflateDecoder, MultiGzDecoder, ZlibDecoder};
 use http_body_util::{BodyExt, Full, combinators::BoxBody};
 use hyper::Response;
-use hyper::body::{Body, Frame};
+use hyper::body::{Body, Frame, SizeHint};
 use hyper::header::{
     ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, ETAG,
     HeaderMap, HeaderValue,
@@ -36,7 +36,7 @@ use hyper::header::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use crate::limits::{MAX_CONTENT_ENCODINGS, MAX_DECODERS, MAX_REWRITE_BODY, REWRITE_WAIT};
+use crate::limits::{MAX_CONTENT_ENCODINGS, MAX_DECODERS, REWRITE_WAIT};
 
 /// Compressed bytes fed per decode step before yielding back to the runtime.
 const INPUT_STEP: usize = 4 << 10;
@@ -214,7 +214,7 @@ fn is_supported_token(name: &str) -> bool {
         || name.eq_ignore_ascii_case("identity")
 }
 
-fn is_zero_q(params: &str) -> bool {
+pub(crate) fn is_zero_q(params: &str) -> bool {
     params.split(';').any(|param| {
         let Some((k, v)) = param.trim_ascii().split_once('=') else {
             return false;
@@ -244,6 +244,7 @@ fn expand_wildcard(params: &str, named: &HashSet<String>) -> Option<String> {
 /// original response headers and compressed stream untouched (fail open).
 /// The decoder permit stays held by the returned body until its buffered
 /// bytes are consumed or dropped.
+#[cfg(test)]
 pub(crate) async fn decompress<B>(
     response: Response<B>,
     codings: Vec<Coding>,
@@ -252,13 +253,26 @@ where
     B: Body<Data = Bytes> + Send + Sync + Unpin + 'static,
     B::Error: Send + Sync + Unpin + 'static,
 {
-    decompress_with(response, codings, &DECODERS).await
+    decompress_limited(response, codings, crate::limits::MAX_REWRITE_BODY).await
+}
+
+pub(crate) async fn decompress_limited<B>(
+    response: Response<B>,
+    codings: Vec<Coding>,
+    limit: usize,
+) -> Response<BoxBody<Bytes, B::Error>>
+where
+    B: Body<Data = Bytes> + Send + Sync + Unpin + 'static,
+    B::Error: Send + Sync + Unpin + 'static,
+{
+    decompress_with(response, codings, &DECODERS, limit).await
 }
 
 async fn decompress_with<B>(
     response: Response<B>,
     codings: Vec<Coding>,
     decoders: &Arc<Semaphore>,
+    limit: usize,
 ) -> Response<BoxBody<Bytes, B::Error>>
 where
     B: Body<Data = Bytes> + Send + Sync + Unpin + 'static,
@@ -272,7 +286,7 @@ where
     let mut raw_frames: VecDeque<Frame<Bytes>> = VecDeque::new();
     let mut raw_bytes = 0usize;
     let mut trailers: Option<HeaderMap> = None;
-    let mut pipeline = Pipeline::new(codings, MAX_REWRITE_BODY);
+    let mut pipeline = Pipeline::new(codings, limit);
 
     let outcome = collect_and_decode(
         &mut body,
@@ -281,6 +295,7 @@ where
         &mut raw_bytes,
         &mut trailers,
         deadline,
+        limit,
     )
     .await;
 
@@ -314,6 +329,7 @@ async fn collect_and_decode<B: Body<Data = Bytes> + Unpin>(
     raw_bytes: &mut usize,
     trailers: &mut Option<HeaderMap>,
     deadline: Instant,
+    limit: usize,
 ) -> DecodeOutcome<B::Error> {
     let mut out = Vec::new();
     let mut steps = 0usize;
@@ -329,7 +345,7 @@ async fn collect_and_decode<B: Body<Data = Bytes> + Unpin>(
                 if out
                     .len()
                     .checked_add(tail.len())
-                    .is_none_or(|total| total > MAX_REWRITE_BODY)
+                    .is_none_or(|total| total > limit)
                 {
                     return DecodeOutcome::Fallback(None);
                 }
@@ -345,11 +361,11 @@ async fn collect_and_decode<B: Body<Data = Bytes> + Unpin>(
                     };
                     let chunk = data.clone();
                     raw_frames.push_back(frame);
-                    if next_raw > MAX_REWRITE_BODY {
+                    if next_raw > limit {
                         return DecodeOutcome::Fallback(None);
                     }
                     *raw_bytes = next_raw;
-                    if !decode_chunk(pipeline, &chunk, &mut out, &mut steps).await {
+                    if !decode_chunk(pipeline, &chunk, &mut out, &mut steps, limit).await {
                         return DecodeOutcome::Fallback(None);
                     }
                 } else {
@@ -370,12 +386,13 @@ async fn decode_chunk(
     chunk: &[u8],
     out: &mut Vec<u8>,
     steps: &mut usize,
+    limit: usize,
 ) -> bool {
     for slice in chunk.chunks(INPUT_STEP) {
         let Ok(decoded) = pipeline.push(slice) else {
             return false;
         };
-        if out.len().saturating_add(decoded.len()) > MAX_REWRITE_BODY {
+        if out.len().saturating_add(decoded.len()) > limit {
             return false;
         }
         out.extend_from_slice(&decoded);
@@ -457,7 +474,7 @@ impl<E> Body for QueuedBody<E> {
     }
 }
 
-struct PrefixBody<B: Body> {
+pub(crate) struct PrefixBody<B: Body> {
     prefix: VecDeque<Frame<Bytes>>,
     terminal_error: Option<B::Error>,
     inner: B,
@@ -465,7 +482,7 @@ struct PrefixBody<B: Body> {
 }
 
 impl<B: Body> PrefixBody<B> {
-    fn new(
+    pub(crate) fn new(
         prefix: VecDeque<Frame<Bytes>>,
         terminal_error: Option<B::Error>,
         inner: B,
@@ -503,6 +520,25 @@ where
             return Poll::Ready(Some(Err(err)));
         }
         Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_empty() && self.terminal_error.is_none() && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        let mut hint = self.inner.size_hint();
+        let buffered: u64 = self
+            .prefix
+            .iter()
+            .filter_map(Frame::data_ref)
+            .map(|bytes| bytes.len() as u64)
+            .sum();
+        if let Some(upper) = hint.upper() {
+            hint.set_upper(upper.saturating_add(buffered));
+        }
+        hint.set_lower(hint.lower().saturating_add(buffered));
+        hint
     }
 }
 

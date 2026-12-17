@@ -99,6 +99,10 @@ impl Lookup {
             pending.report(outcome, rcode);
         }
     }
+
+    pub fn cancel(mut self) {
+        self.0 = None;
+    }
 }
 
 impl Drop for Lookup {

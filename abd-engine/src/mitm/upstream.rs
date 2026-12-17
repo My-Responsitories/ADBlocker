@@ -26,6 +26,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
 
 use super::{Ctx, Origin};
+use crate::encoding::PrefixBody;
 use crate::relay;
 
 /// What a connection can tell the main loop.
@@ -171,6 +172,7 @@ pub(super) async fn carry<C: Future>(
 pub(super) enum ReqBody {
     Incoming(Incoming),
     Full(Full<Bytes>),
+    Prefix(PrefixBody<Incoming>),
 }
 
 impl Body for ReqBody {
@@ -186,6 +188,7 @@ impl Body for ReqBody {
             Self::Full(body) => Pin::new(body)
                 .poll_frame(cx)
                 .map(|opt| opt.map(|res| res.map_err(|never| match never {}))),
+            Self::Prefix(body) => Pin::new(body).poll_frame(cx),
         }
     }
 
@@ -193,6 +196,7 @@ impl Body for ReqBody {
         match self {
             Self::Incoming(body) => body.is_end_stream(),
             Self::Full(body) => body.is_end_stream(),
+            Self::Prefix(body) => body.is_end_stream(),
         }
     }
 
@@ -200,6 +204,7 @@ impl Body for ReqBody {
         match self {
             Self::Incoming(body) => body.size_hint(),
             Self::Full(body) => body.size_hint(),
+            Self::Prefix(body) => body.size_hint(),
         }
     }
 }

@@ -236,7 +236,13 @@ async fn holds_decoder_permit_until_decoded_body_is_consumed() {
         .header(CONTENT_ENCODING, "gzip")
         .body(Full::new(Bytes::from(encoded)))
         .unwrap();
-    let decoded = decompress_with(resp, vec![Coding::Gzip], &decoders).await;
+    let decoded = decompress_with(
+        resp,
+        vec![Coding::Gzip],
+        &decoders,
+        crate::limits::MAX_REWRITE_BODY,
+    )
+    .await;
     assert_eq!(decoders.available_permits(), MAX_DECODERS - 1);
     let bytes = decoded.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(bytes.as_ref(), b"permit test payload");

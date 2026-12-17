@@ -12,9 +12,15 @@
 // You should have received a copy of the GNU General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+use std::io::Write as _;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use hyper::header::{ACCEPT, CACHE_CONTROL, CONTENT_TYPE};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use hyper::header::{
+    ACCEPT, ACCEPT_ENCODING, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, SET_COOKIE,
+};
 use serde_json::{Value, json};
 
 use super::*;
@@ -139,8 +145,21 @@ fn json_fixture(query: &str) -> Response<Full<Bytes>> {
 pub(super) async fn handle_fixture(
     req: Request<Incoming>,
 ) -> std::ops::ControlFlow<Response<Full<Bytes>>, Request<Incoming>> {
-    let path = req.uri().path();
-    if path == "/dns-query" && *req.method() == Method::POST {
+    match req.uri().path() {
+        "/dns-query" => handle_dns_query_fixture(req).await,
+        "/resolve" if *req.method() == Method::GET => {
+            std::ops::ControlFlow::Break(json_fixture(req.uri().query().unwrap_or("")))
+        }
+        "/review-dns" => std::ops::ControlFlow::Break(handle_review_fixture(req).await),
+        "/doh-gzip" => std::ops::ControlFlow::Break(handle_gzip_fixture(req).await),
+        _ => handle_edge_fixture(req).await,
+    }
+}
+
+async fn handle_dns_query_fixture(
+    req: Request<Incoming>,
+) -> std::ops::ControlFlow<Response<Full<Bytes>>, Request<Incoming>> {
+    if *req.method() == Method::POST {
         let bytes = req.into_body().collect().await.unwrap().to_bytes();
         let response = if let Some(reply) = answer_wire_for(&bytes) {
             Response::builder()
@@ -158,8 +177,7 @@ pub(super) async fn handle_fixture(
         };
         return std::ops::ControlFlow::Break(response);
     }
-    if path == "/dns-query"
-        && *req.method() == Method::GET
+    if *req.method() == Method::GET
         && let Some(query) = req.uri().query()
     {
         for pair in query.split('&') {
@@ -178,10 +196,181 @@ pub(super) async fn handle_fixture(
             }
         }
     }
-    if path == "/resolve" && *req.method() == Method::GET {
-        return std::ops::ControlFlow::Break(json_fixture(req.uri().query().unwrap_or("")));
-    }
     std::ops::ControlFlow::Continue(req)
+}
+
+async fn handle_review_fixture(req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let mut resp = if *req.method() == Method::POST {
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        if let Some(reply) = answer_wire_for(&bytes) {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, DNS_MESSAGE)
+                .body(Full::new(Bytes::from(reply)))
+                .unwrap()
+        } else {
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(bytes))
+                .unwrap()
+        }
+    } else {
+        let mut resp = json_fixture(req.uri().query().unwrap_or(""));
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        resp
+    };
+    resp.headers_mut()
+        .insert("x-trace", HeaderValue::from_static("secret"));
+    resp.headers_mut()
+        .insert(SET_COOKIE, HeaderValue::from_static("NAME=one; Path=/"));
+    resp
+}
+
+async fn handle_gzip_fixture(req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let (mime, raw) = if *req.method() == Method::POST {
+        let bytes = req.into_body().collect().await.unwrap().to_bytes();
+        (DNS_MESSAGE, answer_wire_for(&bytes).unwrap())
+    } else {
+        let resp = json_fixture(req.uri().query().unwrap_or(""));
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (DNS_JSON, body.to_vec())
+    };
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&raw).unwrap();
+    let gz = enc.finish().unwrap();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime)
+        .header(CONTENT_ENCODING, "gzip")
+        .body(Full::new(Bytes::from(gz)))
+        .unwrap()
+}
+
+async fn handle_edge_fixture(
+    req: Request<Incoming>,
+) -> std::ops::ControlFlow<Response<Full<Bytes>>, Request<Incoming>> {
+    if *req.method() != Method::GET {
+        return std::ops::ControlFlow::Continue(req);
+    }
+    let resp = match req.uri().path() {
+        "/products" => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::from_static(br#"{"ok":true}"#)))
+            .unwrap(),
+        "/echo-ae" => {
+            let seen = req
+                .headers()
+                .get(ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            let mut resp = json_fixture(req.uri().query().unwrap_or(""));
+            resp.headers_mut()
+                .insert("x-seen-ae", HeaderValue::from_str(&seen).unwrap());
+            resp
+        }
+        "/doh-zstd" => Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, DNS_JSON)
+            .header(CONTENT_ENCODING, "zstd")
+            .body(Full::new(Bytes::from_static(b"raw-zstd-payload")))
+            .unwrap(),
+        "/doh-oversized-json" => {
+            let base = json_fixture(req.uri().query().unwrap_or(""))
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes();
+            let mut padded = base.to_vec();
+            padded.resize(65_536, b' ');
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, DNS_JSON)
+                .body(Full::new(Bytes::from(padded)))
+                .unwrap()
+        }
+        "/doh-mismatch-question" => {
+            let doc = json!({
+                "Status": 0,
+                "TC": false,
+                "RD": true,
+                "RA": true,
+                "Question": [{ "name": "unrelated.test.", "type": 1 }],
+                "Answer": [
+                    { "name": "cloaked.test.", "type": 5, "TTL": 300, "data": "ads.test." },
+                    { "name": "ads.test.", "type": 1, "TTL": 300, "data": "203.0.113.9" }
+                ]
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, DNS_JSON)
+                .body(Full::new(Bytes::from(serde_json::to_vec(&doc).unwrap())))
+                .unwrap()
+        }
+        "/doh-truncated-json" => {
+            let doc = json!({
+                "Status": 0,
+                "TC": true,
+                "RD": true,
+                "RA": true,
+                "Question": [{ "name": "good.test.", "type": 1 }],
+                "Answer": []
+            });
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, DNS_JSON)
+                .body(Full::new(Bytes::from(serde_json::to_vec(&doc).unwrap())))
+                .unwrap()
+        }
+        _ => return std::ops::ControlFlow::Continue(req),
+    };
+    std::ops::ControlFlow::Break(resp)
+}
+
+async fn watch_events(watcher: &mut crate::live::Joined) -> Vec<Value> {
+    let mut out = Vec::new();
+    {
+        let mut feed = std::pin::pin!(crate::live::feed(watcher, &mut out));
+        std::future::poll_fn(|cx| {
+            assert!(feed.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    std::str::from_utf8(&out)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+/// Forwarded DoH emits one resolver HTTP event and one inner DNS event.
+async fn forwarded_doh_watch_event(watcher: &mut crate::live::Joined) -> Value {
+    let events = watch_events(watcher).await;
+    assert_eq!(
+        events.len(),
+        2,
+        "expected 1 resolver HTTP event + 1 DNS event, got: {events:?}"
+    );
+    let mut http = Vec::new();
+    let mut dns = Vec::new();
+    for ev in events {
+        if ev["stage"] == "dns" {
+            dns.push(ev);
+        } else {
+            http.push(ev);
+        }
+    }
+    assert_eq!(http.len(), 1, "expected 1 HTTP event, got: {http:?}");
+    assert_eq!(dns.len(), 1, "expected 1 DNS event, got: {dns:?}");
+    assert_eq!(http[0]["host"], HOST);
+    assert_eq!(http[0]["verdict"], "allowed");
+    dns.pop().unwrap()
 }
 
 async fn send_bytes(
@@ -285,7 +474,7 @@ async fn rfc8484_post_blocks_in_place_over_h1_and_h2_and_forwards_allowed() {
         assert_eq!(rig.hits.load(Relaxed), 1);
         assert!(Question::parse(&allowed_q, false).unwrap().matches(&body));
         assert_eq!(&body[body.len() - 4..], &[203, 0, 113, 7]);
-        let ev = only_watch_event(&mut watch).await;
+        let ev = forwarded_doh_watch_event(&mut watch).await;
         assert_eq!(ev["verdict"], "allowed");
         assert_eq!(ev["dns"]["transport"], "doh");
         assert_eq!(ev["dns"]["outcome"], "reply");
@@ -336,7 +525,7 @@ async fn rfc8484_get_and_post_uncloak_cname_answers() {
     assert_eq!(rig.hits.load(Relaxed), 1);
     assert!(Question::parse(&cloaked_q, false).unwrap().matches(&body));
     assert_eq!(&body[body.len() - 4..], &[0, 0, 0, 0]);
-    let ev = only_watch_event(&mut watch).await;
+    let ev = forwarded_doh_watch_event(&mut watch).await;
     assert_eq!(ev["verdict"], "host_blocked");
     assert_eq!(ev["dns"]["transport"], "doh");
     assert_eq!(ev["dns"]["outcome"], "alias_blocked");
@@ -352,7 +541,7 @@ async fn rfc8484_get_and_post_uncloak_cname_answers() {
     assert_eq!(headers[CACHE_CONTROL], "no-store");
     assert_eq!(rig.hits.load(Relaxed), 2);
     assert_eq!(&body[body.len() - 4..], &[0, 0, 0, 0]);
-    let ev = only_watch_event(&mut watch).await;
+    let ev = forwarded_doh_watch_event(&mut watch).await;
     assert_eq!(ev["dns"]["outcome"], "alias_blocked");
 }
 
@@ -440,7 +629,7 @@ async fn dns_json_blocks_passes_and_uncloaks_cnames() {
     assert_eq!(rig.hits.load(Relaxed), 1);
     let doc: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(doc["Answer"][0]["data"], "203.0.113.7");
-    let ev = only_watch_event(&mut watch).await;
+    let ev = forwarded_doh_watch_event(&mut watch).await;
     assert_eq!(ev["dns"]["outcome"], "reply");
 
     // CNAME-cloaked JSON DoH query is rewritten.
@@ -455,7 +644,7 @@ async fn dns_json_blocks_passes_and_uncloaks_cnames() {
     assert_eq!(rig.hits.load(Relaxed), 2);
     let doc: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(doc["Status"], 5);
-    let ev = only_watch_event(&mut watch).await;
+    let ev = forwarded_doh_watch_event(&mut watch).await;
     assert_eq!(ev["dns"]["outcome"], "alias_blocked");
 }
 
@@ -542,4 +731,299 @@ async fn url_rule_blocking_resolver_runs_before_doh_over_h1_and_h2() {
         assert_eq!(rig.hits.load(Relaxed), 0);
         assert_eq!(&body[body.len() - 4..], &[0, 0, 0, 0]);
     }
+}
+
+#[tokio::test]
+async fn plain_http_does_not_trigger_doh_when_url_filtering_is_off() {
+    let (rig, server) = plain_rig(Setup {
+        rules: "||ads.test^\n",
+        ..Setup::default()
+    })
+    .await;
+    rig.ctx.selection.url_filtering.store(false, Relaxed);
+
+    let origin = tokio::spawn(async move {
+        let (mut stream, _) = server.accept().await.unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf).await.unwrap();
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-json\r\nContent-Length: 15\r\nConnection: close\r\n\r\norigin-plain-ok",
+            )
+            .await
+            .unwrap();
+    });
+
+    let mut app = TcpStream::connect(rig.proxy).await.unwrap();
+    app.write_all(
+        b"GET /resolve?name=ads.test&type=A HTTP/1.1\r\nHost: site.test\r\nAccept: application/dns-json\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let response = plain_response(app).await;
+    origin.await.unwrap();
+    assert!(response.ends_with("origin-plain-ok"), "got: {response}");
+}
+
+#[tokio::test]
+async fn response_stage_url_rules_and_header_cookie_rewrites_apply_to_doh() {
+    // PendingVerdict ($xmlhttprequest inferred from application/json response) blocks with 403.
+    for alpn in [H1, BOTH] {
+        let rig = rig(Setup {
+            rules: "||site.test/review-dns$xmlhttprequest\n",
+            alpn,
+            ..Setup::default()
+        })
+        .await;
+        let mut watch = rig.ctx.services.live.join(None).unwrap();
+        let req = Request::get(format!("https://{HOST}/review-dns?name=good.test&type=A"))
+            .header(hyper::header::HOST, HOST)
+            .header(ACCEPT, DNS_JSON)
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let (_, status, _) = send_bytes(&rig, alpn, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let ev = only_watch_event(&mut watch).await;
+        assert_ne!(ev["stage"], "dns");
+        assert_eq!(ev["host"], HOST);
+        assert_eq!(ev["verdict"], "blocked");
+    }
+
+    // $removeheader and $cookie apply to JSON DoH, wire DoH, and passthrough responses.
+    let rig = rig(Setup {
+        rules: "||site.test/review-dns$removeheader=x-trace\n||site.test/review-dns$cookie=NAME\n",
+        ..Setup::default()
+    })
+    .await;
+
+    let json_req = Request::get(format!("https://{HOST}/review-dns?name=good.test&type=A"))
+        .header(hyper::header::HOST, HOST)
+        .header(ACCEPT, DNS_JSON)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (headers, status, _) = send_bytes(&rig, H1, json_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-trace"));
+    assert!(!headers.contains_key(SET_COOKIE));
+
+    let wire_req = Request::post(format!("https://{HOST}/review-dns"))
+        .header(hyper::header::HOST, HOST)
+        .header(CONTENT_TYPE, DNS_MESSAGE)
+        .body(Full::new(Bytes::from(dns_query(0x5151, "good.test", 1))))
+        .unwrap();
+    let (headers, status, _) = send_bytes(&rig, H1, wire_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!headers.contains_key("x-trace"));
+    assert!(!headers.contains_key(SET_COOKIE));
+
+    let passthrough_req = Request::post(format!("https://{HOST}/review-dns"))
+        .header(hyper::header::HOST, HOST)
+        .header(CONTENT_TYPE, DNS_MESSAGE)
+        .body(Full::new(Bytes::from_static(b"not-a-dns-packet")))
+        .unwrap();
+    let (headers, status, body) = send_bytes(&rig, H1, passthrough_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), b"not-a-dns-packet");
+    assert!(!headers.contains_key("x-trace"));
+    assert!(!headers.contains_key(SET_COOKIE));
+}
+
+#[tokio::test]
+async fn accept_header_with_zero_quality_does_not_trigger_doh() {
+    let rig = rig(Setup {
+        rules: "||ads.test^\n",
+        ..Setup::default()
+    })
+    .await;
+    let req = Request::get(format!("https://{HOST}/products?name=ads.test"))
+        .header(hyper::header::HOST, HOST)
+        .header(ACCEPT, "application/json, application/dns-json;q=0")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (_, status, body) = send_bytes(&rig, H1, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rig.hits.load(Relaxed), 1);
+    assert_eq!(body.as_ref(), br#"{"ok":true}"#);
+}
+
+#[tokio::test]
+async fn oversized_chunked_wire_post_passes_through_unchanged() {
+    let rig = rig(Setup {
+        rules: "||ads.test^\n",
+        ..Setup::default()
+    })
+    .await;
+    let mut padded = dns_query(0x6161, "good.test", 1);
+    padded.resize(4224, 0);
+
+    // Content-Length path passes through.
+    let req = Request::post(format!("https://{HOST}/dns-query"))
+        .header(hyper::header::HOST, HOST)
+        .header(CONTENT_TYPE, DNS_MESSAGE)
+        .body(Full::new(Bytes::from(padded.clone())))
+        .unwrap();
+    let (_, status, body) = send_bytes(&rig, H1, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[body.len() - 4..], &[203, 0, 113, 7]);
+
+    // Chunked transfer encoding over HTTP/1.1 also passes through (not 413).
+    let mut tls = rig.handshake(Trust::System, H1).await.unwrap();
+    let head = format!(
+        "POST /dns-query HTTP/1.1\r\nHost: {HOST}\r\nContent-Type: {DNS_MESSAGE}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(head.as_bytes()).await.unwrap();
+    for chunk in padded.chunks(1024) {
+        tls.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await
+            .unwrap();
+        tls.write_all(chunk).await.unwrap();
+        tls.write_all(b"\r\n").await.unwrap();
+    }
+    tls.write_all(b"0\r\n\r\n").await.unwrap();
+    let mut raw = Vec::new();
+    tls.read_to_end(&mut raw).await.unwrap();
+    assert!(raw.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    assert_eq!(rig.hits.load(Relaxed), 2);
+}
+
+#[tokio::test]
+async fn oversized_json_doh_response_passes_through_unchanged() {
+    let rig = rig(Setup::default()).await;
+    let mut watch = rig.ctx.services.live.join(None).unwrap();
+
+    let req = Request::get(format!(
+        "https://{HOST}/doh-oversized-json?name=good.test&type=A"
+    ))
+    .header(hyper::header::HOST, HOST)
+    .header(ACCEPT, DNS_JSON)
+    .body(Full::new(Bytes::new()))
+    .unwrap();
+    let (_, status, body) = send_bytes(&rig, H1, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), 65_536);
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "reply");
+}
+
+#[tokio::test]
+async fn accept_encoding_forbidding_identity_is_preserved() {
+    let rig = rig(Setup::default()).await;
+    let req = Request::get(format!("https://{HOST}/echo-ae?name=good.test&type=A"))
+        .header(hyper::header::HOST, HOST)
+        .header(ACCEPT, DNS_JSON)
+        .header(ACCEPT_ENCODING, "gzip, identity;q=0")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (headers, status, _) = send_bytes(&rig, H1, req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-seen-ae"], "gzip, identity;q=0");
+}
+
+#[tokio::test]
+async fn compressed_doh_responses_decode_for_uncloaking_and_passthrough_records_reply() {
+    let rig = rig(Setup {
+        rules: "||ads.test^\n",
+        ..Setup::default()
+    })
+    .await;
+    *rig.ctx.selection.dns.write().unwrap() = Arc::new(DnsConfig {
+        cname_uncloaking: true,
+        ..DnsConfig::default()
+    });
+    let mut watch = rig.ctx.services.live.join(None).unwrap();
+
+    // Gzipped wire CNAME cloaking is decoded and blocked.
+    let wire_req = Request::post(format!("https://{HOST}/doh-gzip"))
+        .header(hyper::header::HOST, HOST)
+        .header(CONTENT_TYPE, DNS_MESSAGE)
+        .header(ACCEPT_ENCODING, "gzip")
+        .body(Full::new(Bytes::from(dns_query(0x7171, "cloaked.test", 1))))
+        .unwrap();
+    let (_, status, body) = send_bytes(&rig, H1, wire_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(&body[body.len() - 4..], &[0, 0, 0, 0]);
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "alias_blocked");
+
+    // Gzipped JSON CNAME cloaking is decoded and blocked.
+    let json_cloaked = Request::get(format!("https://{HOST}/doh-gzip?name=cloaked.test&type=A"))
+        .header(hyper::header::HOST, HOST)
+        .header(ACCEPT, DNS_JSON)
+        .header(ACCEPT_ENCODING, "gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (_, status, body) = send_bytes(&rig, H1, json_cloaked).await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["Answer"][0]["data"], "0.0.0.0");
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "alias_blocked");
+
+    // Allowed gzipped JSON response records reply, not failed.
+    let json_good = Request::get(format!("https://{HOST}/doh-gzip?name=good.test&type=A"))
+        .header(hyper::header::HOST, HOST)
+        .header(ACCEPT, DNS_JSON)
+        .header(ACCEPT_ENCODING, "gzip")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (_, status, _) = send_bytes(&rig, H1, json_good).await;
+    assert_eq!(status, StatusCode::OK);
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "reply");
+
+    // Unsupported encoding (zstd) passes through unchanged and records reply, not failed.
+    let zstd_req = Request::get(format!("https://{HOST}/doh-zstd?name=good.test&type=A"))
+        .header(hyper::header::HOST, HOST)
+        .header(ACCEPT, DNS_JSON)
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let (headers, status, body) = send_bytes(&rig, H1, zstd_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[CONTENT_ENCODING], "zstd");
+    assert_eq!(body.as_ref(), b"raw-zstd-payload");
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "reply");
+}
+
+#[tokio::test]
+async fn json_doh_skips_alias_blocking_on_mismatched_question_and_reports_truncated() {
+    let rig = rig(Setup {
+        rules: "||ads.test^\n",
+        ..Setup::default()
+    })
+    .await;
+    *rig.ctx.selection.dns.write().unwrap() = Arc::new(DnsConfig {
+        cname_uncloaking: true,
+        ..DnsConfig::default()
+    });
+    let mut watch = rig.ctx.services.live.join(None).unwrap();
+
+    // Returned Question is unrelated.test -> skip alias blocking even though Answer has CNAME.
+    let mismatch = Request::get(format!(
+        "https://{HOST}/doh-mismatch-question?name=cloaked.test&type=A"
+    ))
+    .header(hyper::header::HOST, HOST)
+    .header(ACCEPT, DNS_JSON)
+    .body(Full::new(Bytes::new()))
+    .unwrap();
+    let (_, status, body) = send_bytes(&rig, H1, mismatch).await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(doc["Question"][0]["name"], "unrelated.test.");
+    assert_eq!(doc["Answer"][1]["data"], "203.0.113.9");
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "reply");
+
+    // TC: true reports truncated in Activity.
+    let truncated = Request::get(format!(
+        "https://{HOST}/doh-truncated-json?name=good.test&type=A"
+    ))
+    .header(hyper::header::HOST, HOST)
+    .header(ACCEPT, DNS_JSON)
+    .body(Full::new(Bytes::new()))
+    .unwrap();
+    let (_, status, _) = send_bytes(&rig, H1, truncated).await;
+    assert_eq!(status, StatusCode::OK);
+    let ev = forwarded_doh_watch_event(&mut watch).await;
+    assert_eq!(ev["dns"]["outcome"], "truncated");
 }
