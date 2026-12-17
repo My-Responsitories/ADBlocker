@@ -65,6 +65,8 @@ const PROBE_UID: u32 = u32::MAX - 1;
 /// Lookup capture, while it runs.
 pub struct Dns {
     running: Option<Running>,
+    bpf_rejected: bool,
+    bpf_cleanup_pending: bool,
 }
 
 struct Running {
@@ -122,7 +124,11 @@ impl Dns {
             .inspect(|_| eprintln!("dns: the filtered apps' lookups are filtered"))
             .inspect_err(|error| eprintln!("dns: {error:#}; lookups are not filtered"))
             .ok();
-        Self { running }
+        Self {
+            running,
+            bpf_rejected: false,
+            bpf_cleanup_pending: false,
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -135,23 +141,51 @@ impl Dns {
         self.running.as_ref().is_some_and(|r| r.rules.using_bpf())
     }
 
+    pub fn bpf_rejected(&self) -> bool {
+        self.bpf_rejected
+            || self
+                .running
+                .as_ref()
+                .is_some_and(|r| r.rules.bpf_rejected())
+    }
+
+    pub fn bpf_chains_clean(&self) -> bool {
+        !self.bpf_cleanup_pending
+            && self
+                .running
+                .as_ref()
+                .is_none_or(|r| r.rules.bpf_chains_clean())
+    }
+
     /// Switches DNS capture off `xt_bpf` and onto legacy anchor-source rules,
     /// or ends lookup capture if the kernel cannot use legacy routing rules.
     pub fn disable_bpf(&mut self) -> anyhow::Result<()> {
-        let Some(running) = &mut self.running else {
-            return Ok(());
-        };
-        if !running.rules.using_bpf() {
-            return Ok(());
+        if let Some(running) = &mut self.running {
+            if !running.rules.using_bpf() && running.rules.bpf_chains_clean() {
+                return Ok(());
+            }
+            let cleaned = running.rules.disable_bpf();
+            self.bpf_rejected |= running.rules.bpf_rejected();
+            self.bpf_cleanup_pending = !running.rules.bpf_chains_clean();
+            if !running.rules.legacy_supported() {
+                eprintln!(
+                    "dns: kernel cannot fall back to legacy lookup rules; lookups are not filtered"
+                );
+                self.end();
+                if !self.bpf_cleanup_pending {
+                    return Ok(());
+                }
+            }
+            return cleaned;
         }
-        let cleaned = running.rules.disable_bpf();
-        if !running.rules.legacy_supported() {
-            eprintln!(
-                "dns: kernel cannot fall back to legacy lookup rules; lookups are not filtered"
-            );
-            self.end();
+        if self.bpf_cleanup_pending {
+            let cleaned = clear();
+            if cleaned.is_ok() {
+                self.bpf_cleanup_pending = false;
+            }
+            return cleaned;
         }
-        cleaned
+        Ok(())
     }
 
     /// Address families for which port-53 DNS capture is live and can back
@@ -194,14 +228,25 @@ impl Dns {
         }
         let set = running.rules.set(uids, families);
         let ok = set.is_ok();
-        if !ok && !running.rules.using_bpf() && !running.rules.legacy_supported() {
+        let rejected = running.rules.bpf_rejected();
+        let clean = running.rules.bpf_chains_clean();
+        let using_bpf = running.rules.using_bpf();
+        let legacy_supported = running.rules.legacy_supported();
+        let outcome = if !ok && !using_bpf && !legacy_supported {
+            None
+        } else {
+            Some(running.failures.record(ok))
+        };
+        self.bpf_rejected |= rejected;
+        self.bpf_cleanup_pending = !clean;
+        let Some(outcome) = outcome else {
             if let Err(error) = &set {
                 eprintln!("dns: {error:#}; lookups are not filtered until a restart");
             }
             self.end();
             return false;
-        }
-        match running.failures.record(ok) {
+        };
+        match outcome {
             Outcome::Quiet => {}
             Outcome::Recovered => eprintln!("dns: lookups are filtered again"),
             Outcome::Failed => {
@@ -221,8 +266,15 @@ impl Dns {
     /// device and its routes.
     fn end(&mut self) {
         if let Some(mut running) = self.running.take() {
+            let had_bpf_refs = running.rules.using_bpf() || !running.rules.bpf_chains_clean();
+            self.bpf_rejected |= running.rules.bpf_rejected();
             if let Err(error) = running.rules.remove() {
                 eprintln!("dns: {error:#}");
+                if had_bpf_refs {
+                    self.bpf_cleanup_pending = true;
+                }
+            } else {
+                self.bpf_cleanup_pending = false;
             }
             running.serving.abort();
         }
@@ -240,7 +292,18 @@ impl Dns {
     /// Takes everything else of ours away, after `withdraw`.
     pub fn remove(&mut self) -> anyhow::Result<()> {
         match &mut self.running {
-            Some(running) => running.rules.remove(),
+            Some(running) => {
+                let result = running.rules.remove();
+                self.bpf_cleanup_pending = !running.rules.bpf_chains_clean();
+                result
+            }
+            None if self.bpf_cleanup_pending => {
+                let result = clear();
+                if result.is_ok() {
+                    self.bpf_cleanup_pending = false;
+                }
+                result
+            }
             None => Ok(()),
         }
     }

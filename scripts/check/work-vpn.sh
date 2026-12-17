@@ -153,7 +153,12 @@ pause_personal_while_work_is_retained() {
     adb shell "$ABD app pause $PACKAGE --minutes 5"
     if ((bpf_mode == 0)); then
         # xt_bpf updates uid_map directly without taking the xtables lock.
-        sleep 0.5
+        local personal=''
+        for ((attempt = 0; attempt < 10; attempt++)); do
+            personal=$(fetch https://example.com/ 0)
+            [[ $personal == "200 "* && $personal != *ADBlocker* ]] && break
+            sleep 0.2
+        done
         quota=$(adb shell "cat /proc/net/xt_quota/$capture_quota")
         gate_for 4 || result=$?
         during=$(adb shell "touch $files/probe-go;
@@ -161,6 +166,8 @@ pause_personal_while_work_is_retained() {
         after=$(pending_selector_restore "$daemon")
         release_lock
         [[ -z $after ]] || die "xt_bpf pause unexpectedly blocked on the xtables lock"
+        expect "personal traffic is unfiltered while the xtables lock is held" "yes" \
+            "$([[ $personal == "200 "* && $personal != *ADBlocker* ]] && echo yes || echo "$personal")"
         expect "capture stays active while the xtables lock is held" "2 0" "$quota $result"
         expect "work TCP and UDP/443 stay filtered while the personal pause runs under xt_bpf" "403 - / error PortUnreachableException" "$during"
     else

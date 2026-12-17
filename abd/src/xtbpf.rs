@@ -37,6 +37,7 @@ use std::io;
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 
@@ -55,6 +56,9 @@ pub const CFG_DNS_V4: u32 = 2;
 pub const CFG_DNS_V6: u32 = 3;
 const CFG_ENTRIES: u32 = 4;
 const MAX_UIDS: u32 = 4096;
+const LOADER_TIMEOUT: Duration = Duration::from_secs(2);
+/// Sentinel UID used only during startup write-probing of `uid_map`.
+const PROBE_UID: u32 = u32::MAX - 1;
 
 /// Android's `AID_NET_ADMIN` group, matching netd's own pinned `xt_bpf` files.
 const AID_NET_ADMIN: u32 = 3005;
@@ -134,6 +138,45 @@ struct KernelSelector {
     active_uids: Mutex<BTreeSet<u32>>,
 }
 
+/// Permanent kernel rejection while updating or deleting a live BPF map entry.
+/// Only BPF map operations emit this error so non-BPF `io::Error` failures
+/// (such as netlink or quota gate writes) never trigger a BPF fallback.
+#[derive(Debug)]
+pub struct BpfMapRejected(io::Error);
+
+impl std::fmt::Display for BpfMapRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for BpfMapRejected {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Classifies a BPF map syscall error, wrapping permanent access/compatibility
+/// failures in [`BpfMapRejected`] while leaving capacity/transient errors
+/// (such as `E2BIG`) retryable.
+pub(crate) fn map_error(err: io::Error) -> anyhow::Error {
+    if matches!(
+        err.raw_os_error(),
+        Some(
+            libc::EPERM
+                | libc::EACCES
+                | libc::EBADF
+                | libc::EROFS
+                | libc::EOPNOTSUPP
+                | libc::EINVAL
+        )
+    ) {
+        BpfMapRejected(err).into()
+    } else {
+        err.into()
+    }
+}
+
 fn sync_uid_set(
     current: &mut BTreeSet<u32>,
     wanted: &BTreeSet<u32>,
@@ -144,12 +187,16 @@ fn sync_uid_set(
     // and update `current` after each syscall so it stays in sync on partial errors.
     let to_remove: Vec<u32> = current.difference(wanted).copied().collect();
     for uid in to_remove {
-        delete(uid).with_context(|| format!("removing UID {uid} from xt_bpf map"))?;
+        delete(uid)
+            .map_err(map_error)
+            .with_context(|| format!("removing UID {uid} from xt_bpf map"))?;
         current.remove(&uid);
     }
     let to_add: Vec<u32> = wanted.difference(current).copied().collect();
     for uid in to_add {
-        insert(uid).with_context(|| format!("adding UID {uid} to xt_bpf map"))?;
+        insert(uid)
+            .map_err(map_error)
+            .with_context(|| format!("adding UID {uid} to xt_bpf map"))?;
         current.insert(uid);
     }
     Ok(())
@@ -170,6 +217,7 @@ impl Selector for KernelSelector {
     fn set_config(&self, slot: u32, enabled: bool) -> Result<()> {
         let value = u32::from(enabled);
         map_update_u32(self.cfg_map.as_raw_fd(), slot, value)
+            .map_err(map_error)
             .with_context(|| format!("updating xt_bpf config slot {slot}"))
     }
 }
@@ -239,6 +287,13 @@ pub fn remove_pins() {
     }
 }
 
+/// Returns whether `err` represents a permanent BPF map access failure
+/// ([`BpfMapRejected`]), excluding non-BPF `io::Error`s and `E2BIG`.
+pub fn is_permanent_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.downcast_ref::<BpfMapRejected>().is_some())
+}
+
 /// Initializes the `xt_bpf` maps and pins the socket-filter programs using
 /// a short-lived `bpfloader` child process. Must be called while the
 /// process is single-threaded (before starting the async runtime).
@@ -247,7 +302,9 @@ pub fn open() -> Result<XtBpf> {
         bail!("{BPF_DIR} is absent");
     }
     let (uid_map, cfg_map) = spawn_loader()?;
-    if let Err(error) = set_pin_permissions() {
+    if let Err(error) =
+        probe_maps(uid_map.as_raw_fd(), cfg_map.as_raw_fd()).and_then(|()| set_pin_permissions())
+    {
         remove_pins();
         return Err(error);
     }
@@ -260,7 +317,21 @@ pub fn open() -> Result<XtBpf> {
     })
 }
 
+fn probe_maps(uid_map: RawFd, cfg_map: RawFd) -> Result<()> {
+    map_update_u32(cfg_map, CFG_DOT_V4, 0).context("probing xt_bpf config map write")?;
+    map_update_u8(uid_map, PROBE_UID, 1).context("probing xt_bpf UID map write")?;
+    map_delete_u32(uid_map, PROBE_UID).context("probing xt_bpf UID map delete")?;
+    Ok(())
+}
+
 fn spawn_loader() -> Result<(OwnedFd, OwnedFd)> {
+    run_loader_with(LOADER_TIMEOUT, run_loader_child)
+}
+
+fn run_loader_with(
+    timeout: Duration,
+    child: impl FnOnce(RawFd) -> i32,
+) -> Result<(OwnedFd, OwnedFd)> {
     let mut sv = [-1i32; 2];
     // SAFETY: `sv` is a valid 2-element array for `socketpair`.
     if unsafe {
@@ -286,26 +357,96 @@ fn spawn_loader() -> Result<(OwnedFd, OwnedFd)> {
     }
     if pid == 0 {
         drop(parent_sock);
-        let code = run_loader_child(child_sock.as_raw_fd());
+        let code = child(child_sock.as_raw_fd());
         // SAFETY: immediate child termination without running parent destructors.
         unsafe { libc::_exit(code) };
     }
     drop(child_sock);
 
-    let received = recv_two_fds(parent_sock.as_raw_fd());
+    let deadline = Instant::now() + timeout;
+    let received = recv_two_fds(parent_sock.as_raw_fd(), deadline);
     drop(parent_sock);
+    let waited = wait_child_bounded(pid, deadline);
+    let status = match (received, waited) {
+        (Err(recv_err), _) => {
+            remove_pins();
+            return Err(recv_err);
+        }
+        (Ok(_), Err(wait_err)) => {
+            remove_pins();
+            return Err(wait_err);
+        }
+        (Ok(fds), Ok(status)) => (fds, status),
+    };
+    if !libc::WIFEXITED(status.1) || libc::WEXITSTATUS(status.1) != 0 {
+        remove_pins();
+        bail!("bpfloader helper exited with status {}", status.1);
+    }
+    Ok(status.0)
+}
+
+fn wait_readable(fd: RawFd, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid 1-element `pollfd` array.
+        let n = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        if n > 0 {
+            return Ok(());
+        }
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "timed out"));
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn wait_child_bounded(pid: libc::pid_t, deadline: Instant) -> Result<libc::c_int> {
+    // SAFETY: `pid` is the live or un-reaped child we forked; `pidfd_open` is
+    // available on GKI 5.10+ (and already required by `lifecycle.rs`).
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) };
+    if raw < 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: terminating the helper child before returning the error.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let _ = reap_child(pid);
+        return Err(err).context("pidfd_open bpfloader helper");
+    }
+    // SAFETY: `raw` is a valid descriptor returned by `pidfd_open`.
+    let pidfd = unsafe { OwnedFd::from_raw_fd(raw as RawFd) };
+    if let Err(err) = wait_readable(pidfd.as_raw_fd(), deadline) {
+        // SAFETY: terminating the timed-out helper child we forked.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let _ = reap_child(pid);
+        return Err(err).context("bpfloader helper timed out before exiting");
+    }
+    reap_child(pid)
+}
+
+fn reap_child(pid: libc::pid_t) -> Result<libc::c_int> {
     let mut status: libc::c_int = 0;
-    // SAFETY: waiting on the child PID we just forked.
-    let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-    if waited < 0 {
-        remove_pins();
-        return Err(io::Error::last_os_error()).context("waitpid bpfloader helper");
+    loop {
+        // SAFETY: reaping the child PID we forked.
+        let waited = unsafe { libc::waitpid(pid, &raw mut status, 0) };
+        if waited == pid {
+            return Ok(status);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err).context("waitpid bpfloader helper");
+        }
     }
-    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
-        remove_pins();
-        bail!("bpfloader helper exited with status {status}");
-    }
-    received.inspect_err(|_| remove_pins())
 }
 
 fn run_loader_child(sock: RawFd) -> i32 {
@@ -571,7 +712,7 @@ fn send_two_fds(sock: RawFd, fds: [RawFd; 2]) -> io::Result<()> {
     }
 }
 
-fn recv_two_fds(sock: RawFd) -> Result<(OwnedFd, OwnedFd)> {
+fn recv_two_fds(sock: RawFd, deadline: Instant) -> Result<(OwnedFd, OwnedFd)> {
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec {
         iov_base: byte.as_mut_ptr().cast(),
@@ -588,11 +729,32 @@ fn recv_two_fds(sock: RawFd) -> Result<(OwnedFd, OwnedFd)> {
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = cbuf.as_mut_ptr().cast();
-    msg.msg_controllen = cmsg_space as _;
-    // SAFETY: `msg` and its buffers are valid; `MSG_CMSG_CLOEXEC` marks received fds close-on-exec.
-    let n = unsafe { libc::recvmsg(sock, &raw mut msg, libc::MSG_CMSG_CLOEXEC) };
-    if n <= 0 {
-        return Err(io::Error::last_os_error()).context("recvmsg map descriptors");
+    let n = loop {
+        wait_readable(sock, deadline).context("waiting for bpfloader map descriptors")?;
+        msg.msg_controllen = cmsg_space as _;
+        // SAFETY: `msg` and its buffers are valid; `MSG_CMSG_CLOEXEC` marks received fds
+        // close-on-exec and `MSG_DONTWAIT` guards against spurious `poll` wakeups.
+        let n = unsafe {
+            libc::recvmsg(
+                sock,
+                &raw mut msg,
+                libc::MSG_CMSG_CLOEXEC | libc::MSG_DONTWAIT,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+            ) {
+                continue;
+            }
+            return Err(err).context("recvmsg map descriptors");
+        }
+        break n;
+    };
+    if n == 0 {
+        bail!("bpfloader helper closed socket without sending map descriptors");
     }
     let mut fds = [-1i32; 2];
     // SAFETY: reading `SCM_RIGHTS` payload validated against `cmsg_len`.
@@ -723,5 +885,84 @@ mod tests {
         assert!(err.is_err());
         assert_eq!(active, BTreeSet::from([10002, 10003]));
         assert_eq!(active, *kernel.borrow());
+    }
+
+    #[test]
+    fn permanent_error_matches_only_bpf_map_errors_and_excludes_e2big() {
+        for errno in [
+            libc::EPERM,
+            libc::EACCES,
+            libc::EBADF,
+            libc::EROFS,
+            libc::EOPNOTSUPP,
+            libc::EINVAL,
+        ] {
+            let err = map_error(io::Error::from_raw_os_error(errno)).context("updating xt_bpf map");
+            assert!(
+                is_permanent_error(&err),
+                "BPF map errno {errno} should be permanent"
+            );
+            // Unwrapped non-BPF io::Error (e.g. netlink or quota gate) must not match.
+            let non_bpf: anyhow::Error = Err::<(), _>(io::Error::from_raw_os_error(errno))
+                .context("adding DNS fwmark rule")
+                .unwrap_err();
+            assert!(
+                !is_permanent_error(&non_bpf),
+                "non-BPF errno {errno} must not be classified as BPF rejection"
+            );
+        }
+        for errno in [libc::E2BIG, libc::EIO, libc::EAGAIN] {
+            let err = map_error(io::Error::from_raw_os_error(errno)).context("updating xt_bpf map");
+            assert!(
+                !is_permanent_error(&err),
+                "errno {errno} should not be permanent"
+            );
+        }
+    }
+
+    fn sleep_raw_secs(secs: libc::time_t) {
+        let req = libc::timespec {
+            tv_sec: secs,
+            tv_nsec: 0,
+        };
+        // SAFETY: async-signal-safe raw sleep inside forked test child.
+        unsafe { libc::nanosleep(&raw const req, std::ptr::null_mut()) };
+    }
+
+    #[test]
+    fn loader_bounds_wait_before_sending_descriptors() {
+        let _guard = crate::test_forks::forking();
+        let start = Instant::now();
+        let err = run_loader_with(Duration::from_millis(100), |_sock| {
+            sleep_raw_secs(10);
+            0
+        })
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(format!("{err:#}").contains("timed out"));
+    }
+
+    #[test]
+    fn loader_bounds_wait_after_sending_descriptors() {
+        let _guard = crate::test_forks::forking();
+        let start = Instant::now();
+        let err = run_loader_with(Duration::from_millis(100), |sock| {
+            let mut pipe_fds = [-1i32; 2];
+            // SAFETY: raw syscall inside forked test child.
+            if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+                return 1;
+            }
+            let _ = send_two_fds(sock, pipe_fds);
+            // SAFETY: closing child's copies after sending.
+            unsafe {
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+            }
+            sleep_raw_secs(10);
+            0
+        })
+        .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(format!("{err:#}").contains("timed out"));
     }
 }

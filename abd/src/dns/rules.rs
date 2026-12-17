@@ -35,7 +35,7 @@ use super::serve::{RouteMode, SharedRouteMode};
 use super::{CHAIN, OUT_CHAIN, SOURCE_V4, SOURCE_V6};
 use crate::capture::{MARK_BYPASS, MARK_DNS};
 use crate::rules::{
-    Families, Family, Jump, RestoreRejected, Tools, install_chains, remove_chains, uid_ranges,
+    Families, Family, Jump, Tools, install_chains, is_bpf_rejected, remove_chains, uid_ranges,
 };
 use crate::xtbpf::{self, XtBpf};
 
@@ -153,6 +153,8 @@ enum Chain {
 pub(super) struct Rules {
     kernel: Box<dyn Kernel>,
     bpf: Option<XtBpf>,
+    bpf_rejected: bool,
+    bpf_cleanup_pending: bool,
     mode: SharedRouteMode,
     legacy_supported: bool,
     /// Where TPROXY delivers.
@@ -176,6 +178,8 @@ impl Rules {
         Self {
             kernel,
             bpf,
+            bpf_rejected: false,
+            bpf_cleanup_pending: false,
             mode,
             legacy_supported: true,
             port,
@@ -202,15 +206,24 @@ impl Rules {
         self.bpf.is_some()
     }
 
+    pub(super) fn bpf_rejected(&self) -> bool {
+        self.bpf_rejected
+    }
+
+    pub(super) fn bpf_chains_clean(&self) -> bool {
+        !self.bpf_cleanup_pending
+    }
+
     /// Cleans up any `xt_bpf` DNS rules and switches permanently to legacy
     /// anchor-source policy routing.
     pub(super) fn disable_bpf(&mut self) -> anyhow::Result<()> {
-        if self.bpf.is_none() {
+        if self.bpf.is_none() && !self.bpf_cleanup_pending {
             return Ok(());
         }
         let cleaned = self.remove();
         self.bpf = None;
         self.mode.set(RouteMode::AnchorSource);
+        self.bpf_cleanup_pending = cleaned.is_err();
         cleaned
     }
 
@@ -255,6 +268,9 @@ impl Rules {
     }
 
     fn set_legacy(&mut self, uids: &BTreeSet<u32>, families: Families) -> anyhow::Result<()> {
+        if self.bpf_cleanup_pending {
+            self.disable_bpf()?;
+        }
         let wanted = self.wanted(uids, families);
         let settled = Family::BOTH.iter().all(|&family| {
             let chain = self.chains[family as usize];
@@ -337,7 +353,8 @@ impl Rules {
         }
         let applied = self.apply_bpf(want);
         if let Err(error) = applied {
-            if error.downcast_ref::<RestoreRejected>().is_some() {
+            if is_bpf_rejected(&error) {
+                self.bpf_rejected = true;
                 eprintln!("dns: {error:#}; falling back to xt_owner");
                 if let Err(cleanup) = self.disable_bpf() {
                     return Err(
@@ -444,7 +461,11 @@ impl Rules {
             }
         }
         let [v4, v6] = removed;
-        crate::cleanup::finish([withdrawn, v4, v6])
+        let result = crate::cleanup::finish([withdrawn, v4, v6]);
+        if result.is_ok() {
+            self.bpf_cleanup_pending = false;
+        }
+        result
     }
 }
 

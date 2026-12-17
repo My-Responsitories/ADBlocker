@@ -267,8 +267,29 @@ dot_reject_packets() {
 # Enabling block-dot-853 must load cleanly through iptables-restore and
 # ip6tables-restore without dropping active app capture, and reject direct
 # outbound TCP 853 from the selected app with a TCP reset.
+await_dot_probe() {
+    local mode=$1 target_uid=$2 label=$3 attempt before after got='' matched=1
+    for ((attempt = 0; attempt < 6; attempt++)); do
+        before=$(dot_reject_packets "$target_uid" 4)
+        got=$(fetch http://192.0.2.1:853/)
+        after=$(dot_reject_packets "$target_uid" 4)
+        if [[ $mode == on ]]; then
+            if [[ $got == "error ConnectException" && $after -gt $before ]]; then
+                matched=0
+                break
+            fi
+        elif [[ $got == "error SocketTimeoutException" && $after -eq $before ]]; then
+            matched=0
+            break
+        fi
+        sleep 0.5
+    done
+    expect "$label" "yes" \
+        "$( ((matched == 0)) && echo yes || echo "got='$got' packets=$after (was $before)" )"
+}
+
 check_dot_853() {
-    local dot_families=(4) family v6_dns_rules before after attempt got=''
+    local dot_families=(4) family v6_dns_rules attempt got=''
     for ((attempt = 0; attempt < 20; attempt++)); do
         got=$(fetch https://example.com/)
         [[ $got == "200 "*ADBlocker* ]] && break
@@ -289,11 +310,7 @@ check_dot_853() {
         fi
     done
     if bpf_dot_enabled 4; then
-        before=$(dot_reject_packets "$uid" 4)
-        fetch http://192.0.2.1:853/ >/dev/null || true
-        after=$(dot_reject_packets "$uid" 4)
-        expect "outbound TCP 853 is not reset while disabled" \
-            "yes" "$( ((after == before)) && echo yes || echo "$after (was $before)" )"
+        await_dot_probe off "$uid" "outbound TCP 853 is not reset while disabled"
     fi
 
     adb shell "$ABD dns set --block-dot-853 on"
@@ -307,12 +324,7 @@ check_dot_853() {
     await_selected_uid "$uid" 0
     expect "enabling TCP 853 fallback keeps HTTPS filtering active" \
         "200 *ADBlocker*" "$(fetch https://example.com/)"
-    before=$(dot_reject_packets "$uid" 4)
-    expect "outbound TCP 853 from the selected app is reset" \
-        "error ConnectException" "$(fetch http://192.0.2.1:853/)"
-    after=$(dot_reject_packets "$uid" 4)
-    expect "the TCP 853 rejection rule counted the reset packet" \
-        "yes" "$( ((after > before)) && echo yes || echo "$after (was $before)" )"
+    await_dot_probe on "$uid" "outbound TCP 853 from the selected app is reset and counted"
     adb shell "$ABD dns set --block-dot-853 off"
     for family in "${capture_families[@]}"; do
         if ! bpf_dot_enabled "$family"; then
@@ -320,11 +332,7 @@ check_dot_853() {
         fi
     done
     if bpf_dot_enabled 4; then
-        before=$(dot_reject_packets "$uid" 4)
-        fetch http://192.0.2.1:853/ >/dev/null || true
-        after=$(dot_reject_packets "$uid" 4)
-        expect "outbound TCP 853 is no longer reset after disabling" \
-            "yes" "$( ((after == before)) && echo yes || echo "$after (was $before)" )"
+        await_dot_probe off "$uid" "outbound TCP 853 is no longer reset after disabling"
     fi
     await_selected_uid "$uid" 0
 }

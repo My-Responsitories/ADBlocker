@@ -39,7 +39,7 @@ use crate::system_tools;
 use crate::xtbpf::{self, XtBpf};
 
 use routing::{arm, disarm_all, remove_route};
-pub(crate) use xtables::{Jump, RestoreRejected, install_chains, remove_chains};
+pub(crate) use xtables::{Jump, install_chains, is_bpf_rejected, remove_chains};
 
 /// The routing table that delivers to `lo`. Android numbers its own from
 /// 1000, one for each interface, and the kernel's are 253 to 255.
@@ -520,6 +520,7 @@ impl<'a> Plan<'a> {
 pub struct Rules {
     tools: Box<dyn Tools>,
     bpf: Option<XtBpf>,
+    bpf_cleanup_pending: bool,
     active: Option<Active>,
     state: [State; 2],
     port: u16,
@@ -548,6 +549,7 @@ impl Rules {
         Self {
             tools,
             bpf,
+            bpf_cleanup_pending: false,
             active: None,
             state: [State::Unknown; 2],
             port,
@@ -565,14 +567,19 @@ impl Rules {
         self.bpf.is_some()
     }
 
+    pub fn bpf_chains_clean(&self) -> bool {
+        !self.bpf_cleanup_pending
+    }
+
     /// Removes any installed `xt_bpf` chains and switches permanently to
     /// `xt_owner` matching.
     pub fn disable_bpf(&mut self) -> anyhow::Result<()> {
-        if self.bpf.is_none() {
+        if self.bpf.is_none() && !self.bpf_cleanup_pending {
             return Ok(());
         }
         let cleaned = self.remove();
         self.bpf = None;
+        self.bpf_cleanup_pending = cleaned.is_err();
         cleaned
     }
 
@@ -595,7 +602,7 @@ impl Rules {
             disarm_all(self.tools.as_mut())?;
         }
         if let Err(error) = self.apply(&plan) {
-            if self.bpf.is_some() && error.downcast_ref::<RestoreRejected>().is_some() {
+            if self.bpf.is_some() && is_bpf_rejected(&error) {
                 self.fallback_to_owner(&plan, error)?;
             } else {
                 return match disarm_all(self.tools.as_mut()) {
@@ -744,7 +751,11 @@ impl Rules {
             };
             result
         });
-        crate::cleanup::finish([disarmed, v4, v6])
+        let result = crate::cleanup::finish([disarmed, v4, v6]);
+        if result.is_ok() {
+            self.bpf_cleanup_pending = false;
+        }
+        result
     }
 }
 
@@ -776,6 +787,7 @@ mod tests {
         staged: BTreeMap<String, String>,
         commands: Vec<String>,
         blocked: Vec<&'static str>,
+        fail_next_restore: Option<i32>,
         reject_bpf: BTreeSet<&'static str>,
         jumps: BTreeSet<String>,
         chains: BTreeSet<(String, String, String)>,
@@ -797,6 +809,11 @@ mod tests {
             kernel.commands.push(command);
             if blocked {
                 return Ok(4);
+            }
+            if tool.ends_with("-restore")
+                && let Some(code) = kernel.fail_next_restore.take()
+            {
+                return Ok(code);
             }
             if tool == "ip" {
                 let family = usize::from(args[0] == "-6");
@@ -1471,15 +1488,25 @@ mod tests {
     struct FakeSelector {
         uids: std::sync::Mutex<BTreeSet<u32>>,
         configs: std::sync::Mutex<BTreeMap<u32, bool>>,
+        fail_sync_uids: std::sync::Mutex<Option<i32>>,
+        fail_set_config: std::sync::Mutex<Option<i32>>,
     }
 
     impl xtbpf::Selector for FakeSelector {
         fn sync_uids(&self, uids: &BTreeSet<u32>) -> anyhow::Result<()> {
+            if let Some(errno) = *self.fail_sync_uids.lock().unwrap() {
+                return Err(xtbpf::map_error(std::io::Error::from_raw_os_error(errno)))
+                    .context("adding UID to xt_bpf map");
+            }
             *self.uids.lock().unwrap() = uids.clone();
             Ok(())
         }
 
         fn set_config(&self, slot: u32, enabled: bool) -> anyhow::Result<()> {
+            if let Some(errno) = *self.fail_set_config.lock().unwrap() {
+                return Err(xtbpf::map_error(std::io::Error::from_raw_os_error(errno)))
+                    .context("updating xt_bpf config slot");
+            }
             self.configs.lock().unwrap().insert(slot, enabled);
             Ok(())
         }
@@ -1612,5 +1639,57 @@ mod tests {
                 .is_err()
         );
         assert!(rules.using_bpf());
+    }
+
+    #[test]
+    fn xtbpf_does_not_fall_back_on_timeout_or_killed_restore() {
+        for code in [124, 137] {
+            let fake = Fake::default();
+            fake.0.borrow_mut().fail_next_restore = Some(code);
+            let selector = std::sync::Arc::new(FakeSelector::default());
+            let mut rules = Rules::with(
+                Box::new(fake.clone()),
+                40000,
+                Some(XtBpf::from_selector(selector)),
+            );
+            assert!(
+                rules
+                    .set(&chosen(), Families::DualStack, Owners::Confirmed)
+                    .is_err(),
+                "exit {code} should fail the attempt"
+            );
+            assert!(rules.using_bpf(), "exit {code} should remain on xt_bpf");
+            rules
+                .set(&chosen(), Families::DualStack, Owners::Confirmed)
+                .unwrap();
+            assert!(rules.using_bpf());
+            assert!(fake.0.borrow().staged["iptables"].contains("-m bpf"));
+        }
+    }
+
+    #[test]
+    fn xtbpf_falls_back_to_owner_on_permanent_map_write_error() {
+        for fail_config in [true, false] {
+            let fake = Fake::default();
+            let selector = std::sync::Arc::new(FakeSelector::default());
+            if fail_config {
+                *selector.fail_set_config.lock().unwrap() = Some(libc::EPERM);
+            } else {
+                *selector.fail_sync_uids.lock().unwrap() = Some(libc::EPERM);
+            }
+            let mut rules = Rules::with(
+                Box::new(fake.clone()),
+                40000,
+                Some(XtBpf::from_selector(selector)),
+            );
+            rules
+                .set(&chosen(), Families::DualStack, Owners::Confirmed)
+                .unwrap();
+            assert!(!rules.using_bpf());
+            assert!(rules.bpf_chains_clean());
+            let kernel = fake.0.borrow();
+            assert!(kernel.capture_gate);
+            assert!(kernel.staged["iptables"].contains("--uid-owner 10001-10001"));
+        }
     }
 }

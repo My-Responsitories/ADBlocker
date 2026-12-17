@@ -428,6 +428,7 @@ fn the_tproxy_rules_go_without_touching_the_routing_rules_and_each_family_alone(
 #[derive(Default)]
 struct FakeSelector {
     configs: std::sync::Mutex<BTreeMap<u32, bool>>,
+    fail_set_config: std::sync::Mutex<Option<i32>>,
 }
 
 impl xtbpf::Selector for FakeSelector {
@@ -436,6 +437,10 @@ impl xtbpf::Selector for FakeSelector {
     }
 
     fn set_config(&self, slot: u32, enabled: bool) -> anyhow::Result<()> {
+        if let Some(errno) = *self.fail_set_config.lock().unwrap() {
+            return Err(xtbpf::map_error(std::io::Error::from_raw_os_error(errno)))
+                .context("updating xt_bpf config slot");
+        }
         self.configs.lock().unwrap().insert(slot, enabled);
         Ok(())
     }
@@ -554,4 +559,56 @@ fn xtbpf_dns_fallback_fails_cleanly_when_legacy_routing_is_unsupported() {
     assert!(state.rules.is_empty());
     assert_eq!(state.fwmark_rules, [false, false]);
     assert!(state.chains.is_empty() && state.out_chains.is_empty());
+}
+
+#[test]
+fn xtbpf_dns_tracks_dirty_cleanup_when_ipv4_chain_removal_fails_and_retries() {
+    let fake = Fake::default();
+    {
+        let mut state = fake.0.borrow_mut();
+        state.reject_bpf.insert("ip6tables");
+        // Let IPv4 restore succeed and jump link, then block IPv4 chain deletion.
+        state.blocked = vec!["iptables -w 5 -t mangle -X"];
+    }
+    let selector = std::sync::Arc::new(FakeSelector::default());
+    let mut rules = Rules::new(
+        Box::new(fake.clone()),
+        40001,
+        true,
+        Some(XtBpf::from_selector(selector)),
+    );
+
+    assert!(rules.set(&chosen(), Families::DualStack).is_err());
+    assert!(!rules.using_bpf());
+    assert!(rules.bpf_rejected());
+    assert!(!rules.bpf_chains_clean());
+    assert!(fake.0.borrow().out_chains.contains("iptables"));
+
+    // Unblock IPv4 cleanup; retrying disable_bpf removes the leftover chain.
+    fake.0.borrow_mut().blocked.clear();
+    rules.disable_bpf().unwrap();
+    assert!(rules.bpf_chains_clean());
+    assert!(fake.0.borrow().out_chains.is_empty());
+}
+
+#[test]
+fn xtbpf_dns_falls_back_to_legacy_on_permanent_map_write_error() {
+    let fake = Fake::default();
+    let selector = std::sync::Arc::new(FakeSelector::default());
+    *selector.fail_set_config.lock().unwrap() = Some(libc::EPERM);
+    let mut rules = Rules::new(
+        Box::new(fake.clone()),
+        40001,
+        true,
+        Some(XtBpf::from_selector(selector)),
+    );
+
+    rules.set(&chosen(), Families::DualStack).unwrap();
+    assert!(!rules.using_bpf());
+    assert!(rules.bpf_rejected());
+    assert!(rules.bpf_chains_clean());
+    assert_eq!(rules.route_mode().load(), RouteMode::AnchorSource);
+    let state = fake.0.borrow();
+    assert!(state.out_chains.is_empty());
+    assert!(!state.rules.is_empty());
 }
