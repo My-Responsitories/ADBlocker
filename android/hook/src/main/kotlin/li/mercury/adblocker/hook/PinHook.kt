@@ -18,6 +18,8 @@ package li.mercury.adblocker.hook
 
 import android.util.Log
 import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -45,6 +47,35 @@ class PinHook : XposedModule() {
         // package can bring its own OkHttp.
         if (platformHooked.compareAndSet(false, true)) install("Android's") { hooks.installPlatform() }
         install("OkHttp's") { hooks.installOkHttp(param.classLoader) }
+    }
+
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        // Transfer only a classloader-neutral primitive so the old generation
+        // can be collected once old hooks are replaced.
+        param.setSavedInstanceState(platformHooked.get())
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        val hadPlatform = param.savedInstanceState as? Boolean ?: false
+        if (hadPlatform) platformHooked.set(true)
+
+        try {
+            val replaced = hooks.reattach(param.oldHookHandles)
+            if (replaced > 0) log(Log.INFO, PinHooks.TAG, "reloaded $replaced certificate checks")
+        } catch (e: Throwable) {
+            log(Log.WARN, PinHooks.TAG, "could not reload certificate checks (${e.javaClass.simpleName})")
+            param.oldHookHandles.forEach {
+                try {
+                    it.unhook()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        // Fill in any platform checks added by the new generation (already
+        // replaced methods are skipped by PinHooks' hooked set).
+        if (hadPlatform) install("Android's") { hooks.installPlatform() }
     }
 
     /** Installs one set of hooks, and logs what became of it alone. */

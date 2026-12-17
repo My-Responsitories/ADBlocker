@@ -47,11 +47,70 @@ internal class PinHooks(private val xposed: XposedInterface, private val platfor
     // and the same ones for each SSLContext.
     private val looked: MutableSet<Class<*>> = ConcurrentHashMap.newKeySet()
 
+    private val validatedChainHooker = ValidatedChainHooker(policy)
     private val appTrustManagerHooker = TrustManagerHooker(policy) { false }
 
     // The app's default trust manager is left to fail: it is what the
     // policy validates with, and its pins are Network Security Config's.
     private val platformTrustManagerHooker = TrustManagerHooker(policy) { it === platform.manager }
+    private val sslContextHooker = SslContextHooker(::hookAppTrustManagers)
+    private val okHttpPinHooker = OkHttpPinHooker(policy)
+
+    /**
+     * Atomically replaces hooks carried over from the previous module
+     * generation on API 102+ hot reload, unhooking any unknown handles so old
+     * classloaders are never retained.
+     */
+    fun reattach(handles: List<XposedInterface.HookHandle>): Int {
+        if (xposed.apiVersion >= XposedInterface.API_102) {
+            var replaced = 0
+            for (handle in handles) {
+                val id = handle.id
+                val hooker = hookerFor(id)
+                if (hooker == null) {
+                    unhookQuietly(handle)
+                    continue
+                }
+                try {
+                    handle.replaceHook(hooker)
+                    val method = handle.executable as? Method
+                    if (method != null) {
+                        hooked.add(method)
+                        if (id == HOOK_APP_TRUST_MANAGER) looked.add(method.declaringClass)
+                    }
+                    replaced++
+                } catch (e: RuntimeException) {
+                    warn("a certificate check could not be reloaded", e)
+                    unhookQuietly(handle)
+                } catch (e: XposedFrameworkError) {
+                    warn("a certificate check could not be reloaded", e)
+                    unhookQuietly(handle)
+                }
+            }
+            return replaced
+        }
+        handles.forEach(::unhookQuietly)
+        return 0
+    }
+
+    private fun hookerFor(id: String?): XposedInterface.Hooker? = when (id) {
+        HOOK_NETWORK_SECURITY_PINS -> validatedChainHooker
+        HOOK_PLATFORM_TRUST_MANAGER -> platformTrustManagerHooker
+        HOOK_SSL_CONTEXT_INIT -> sslContextHooker
+        HOOK_APP_TRUST_MANAGER -> appTrustManagerHooker
+        HOOK_OKHTTP_PIN -> okHttpPinHooker
+        else -> null
+    }
+
+    private fun unhookQuietly(handle: XposedInterface.HookHandle) {
+        try {
+            handle.unhook()
+        } catch (e: RuntimeException) {
+            warn("an old certificate check could not be unhooked", e)
+        } catch (e: XposedFrameworkError) {
+            warn("an old certificate check could not be unhooked", e)
+        }
+    }
 
     /** Hooks Android's checks, once per process. Returns how many were hooked. */
     fun installPlatform(): Int = listOf(
@@ -81,15 +140,14 @@ internal class PinHooks(private val xposed: XposedInterface, private val platfor
         } catch (_: ClassNotFoundException) {
             return 0
         }
-        val hooker = OkHttpPinHooker(policy)
-        return pinner.declaredMethods.filter(::isOkHttpCheck).count { hook(it, hooker) }
+        return pinner.declaredMethods.filter(::isOkHttpCheck).count { hook(HOOK_OKHTTP_PIN, it, okHttpPinHooker) }
     }
 
     @SuppressLint("PrivateApi")
     private fun hookNetworkSecurityPins(): Int {
         val type = Class.forName("android.security.net.config.NetworkSecurityTrustManager")
         val checkPins = HiddenApiBypass.getDeclaredMethod(type, "checkPins", List::class.java)
-        if (!hook(checkPins, ValidatedChainHooker(policy))) return 0
+        if (!hook(HOOK_NETWORK_SECURITY_PINS, checkPins, validatedChainHooker)) return 0
         // A private method can be compiled into its callers in the boot
         // image, where a hook on it is never reached; its callers are the
         // server checks of the same class.
@@ -115,7 +173,9 @@ internal class PinHooks(private val xposed: XposedInterface, private val platfor
     @SuppressLint("PrivateApi")
     private fun hookPlatformTrustManager(name: String): Int {
         val type = Class.forName(name, false, null)
-        return platformServerChecks(HiddenApiBypass.getDeclaredMethods(type)).count { hook(it, platformTrustManagerHooker) }
+        return platformServerChecks(HiddenApiBypass.getDeclaredMethods(type)).count {
+            hook(HOOK_PLATFORM_TRUST_MANAGER, it, platformTrustManagerHooker)
+        }
     }
 
     private fun hookSslContextInit(): Int {
@@ -125,7 +185,7 @@ internal class PinHooks(private val xposed: XposedInterface, private val platfor
             Array<TrustManager>::class.java,
             SecureRandom::class.java,
         )
-        return if (hook(init, SslContextHooker(::hookAppTrustManagers))) 1 else 0
+        return if (hook(HOOK_SSL_CONTEXT_INIT, init, sslContextHooker)) 1 else 0
     }
 
     /** Hooks the checks of the trust managers the app wrote, from its class up to Android's. */
@@ -133,18 +193,22 @@ internal class PinHooks(private val xposed: XposedInterface, private val platfor
         for (manager in managers.filterIsInstance<X509TrustManager>()) {
             var type: Class<*>? = manager.javaClass
             while (type != null && isAppClass(type) && looked.add(type)) {
-                type.declaredMethods.filter(::isServerCheck).forEach { hook(it, appTrustManagerHooker) }
+                type.declaredMethods.filter(::isServerCheck).forEach {
+                    hook(HOOK_APP_TRUST_MANAGER, it, appTrustManagerHooker)
+                }
                 type = type.superclass
             }
         }
     }
 
-    private fun hook(method: Method, hooker: XposedInterface.Hooker): Boolean {
+    private fun hook(id: String, method: Method, hooker: XposedInterface.Hooker): Boolean {
         // A method is tried once, so that one that cannot be hooked is not
         // tried, and reported, at every SSLContext.
         if (!hooked.add(method)) return false
         return try {
-            xposed.hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(hooker)
+            val builder = xposed.hook(method).setExceptionMode(ExceptionMode.PROTECTIVE)
+            if (xposed.apiVersion >= XposedInterface.API_102) builder.setId(id)
+            builder.intercept(hooker)
             true
         } catch (e: RuntimeException) {
             warn("a certificate check cannot be hooked", e)
@@ -160,5 +224,11 @@ internal class PinHooks(private val xposed: XposedInterface, private val platfor
 
     companion object {
         const val TAG = "ADBlocker"
+
+        internal const val HOOK_NETWORK_SECURITY_PINS = "network_security_pins"
+        internal const val HOOK_PLATFORM_TRUST_MANAGER = "platform_trust_manager"
+        internal const val HOOK_SSL_CONTEXT_INIT = "ssl_context_init"
+        internal const val HOOK_APP_TRUST_MANAGER = "app_trust_manager"
+        internal const val HOOK_OKHTTP_PIN = "okhttp_pin"
     }
 }

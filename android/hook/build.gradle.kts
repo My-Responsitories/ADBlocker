@@ -35,4 +35,5 @@ dependencies {
 
     testImplementation(libs.bouncycastle.bcpkix)
     testImplementation(libs.kotlin.test.junit)
+    testImplementation(libs.libxposed.api)
 }
